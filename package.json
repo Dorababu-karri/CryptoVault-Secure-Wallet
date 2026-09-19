@@ -1,0 +1,16 @@
+{
+  "name": "cryptovault",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "contracts",
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "compile": "npm --workspace=contracts run compile",
+    "test:contracts": "npm --workspace=contracts run test",
+    "dev:server": "npm --workspace=server run dev",
+    "dev:client": "npm --workspace=client run dev"
+  }
+}
