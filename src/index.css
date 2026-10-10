@@ -1,0 +1,28 @@
+@import "tailwindcss";
+
+@theme {
+  /* Light Mode Palette */
+  --color-cv-base: #F8FAFC; /* Slate 50 - Very light background */
+  --color-cv-surface: #FFFFFF; /* White - For cards */
+  --color-cv-surface-light: #F1F5F9; /* Slate 100 - Hover states */
+  --color-cv-surface-dark: #F1F5F9; /* Slate 100 - Inset areas */
+  --color-cv-border: #E2E8F0; /* Slate 200 - Borders */
+  
+  /* Text Colors */
+  --color-cv-text-primary: #0F172A; /* Slate 900 - Main text */
+  --color-cv-text-secondary: #475569; /* Slate 600 - Secondary text */
+  --color-cv-text-muted: #94A3B8; /* Slate 400 - Muted text */
+  
+  /* Accents */
+  --color-cv-accent: #7C3AED; /* Ethereum Violet */
+  --color-cv-accent-blue: #627EEA; /* Ethereum Blue */
+}
+
+body {
+  background-color: var(--color-cv-base);
+  color: var(--color-cv-text-primary);
+  margin: 0;
+  font-family: 'Inter', system-ui, Avenir, Helvetica, Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
