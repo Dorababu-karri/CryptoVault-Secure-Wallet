@@ -21,7 +21,7 @@ async function runTests() {
   try {
     await decryptWallet(enc1, passwordB);
     console.log(`Test 2 (Wrong Password): FAILED (Did not throw)`);
-  } catch (e) {
+  } catch {
     console.log(`Test 2 (Wrong Password): PASSED (Threw correctly)`);
   }
 

@@ -28,4 +28,3 @@ server/.env
 
 # Markdown files
 *.md
-!README.md

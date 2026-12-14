@@ -31,7 +31,7 @@ async function runUnlockTests() {
     const decryptedKey = await decryptWallet(encryptedPayload, password);
     const restoredWallet = new ethers.Wallet(decryptedKey);
     assert(restoredWallet.address === originalWallet.address, "A wallet encrypted with a password can be unlocked and addresses match");
-  } catch (e) {
+  } catch {
     assert(false, "A wallet encrypted with a password can be unlocked and addresses match");
   }
 
@@ -39,7 +39,7 @@ async function runUnlockTests() {
   try {
     await decryptWallet(encryptedPayload, wrongPassword);
     assert(false, "An incorrect password does not unlock the wallet");
-  } catch (e) {
+  } catch {
     assert(true, "An incorrect password does not unlock the wallet");
   }
 
@@ -48,7 +48,7 @@ async function runUnlockTests() {
     const corruptedPayload = { ...encryptedPayload, ciphertext: "corrupted" };
     await decryptWallet(corruptedPayload, password);
     assert(false, "A corrupted payload does not unlock the wallet");
-  } catch (e) {
+  } catch {
     assert(true, "A corrupted payload does not unlock the wallet");
   }
 

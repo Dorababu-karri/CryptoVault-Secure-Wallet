@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { ethers } from 'ethers';
 import { Header } from './components/Header';
 import { Button } from './components/Button';
@@ -15,16 +15,10 @@ interface WalletState {
 
 export default function App() {
   const [wallet, setWallet] = useState<WalletState | null>(null);
-  const [hasSavedWallet, setHasSavedWallet] = useState(false);
+  const [hasSavedWallet, setHasSavedWallet] = useState(() => hasEncryptedWallet());
   const [unlockPassword, setUnlockPassword] = useState('');
   const [isUnlocking, setIsUnlocking] = useState(false);
   const [unlockError, setUnlockError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (hasEncryptedWallet()) {
-      setHasSavedWallet(true);
-    }
-  }, []);
 
   const handleUnlock = async () => {
     if (!unlockPassword) return;
