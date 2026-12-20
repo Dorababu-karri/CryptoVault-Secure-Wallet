@@ -4,6 +4,8 @@ import { Button } from './Button';
 import { encryptWallet, decryptWallet } from '../crypto/walletEncryption';
 import type { EncryptedWallet } from '../crypto/walletEncryption';
 import { saveEncryptedWallet } from '../crypto/walletStorage';
+import type { WalletRegistrationStatus } from '../api/users';
+import type { SepoliaBalanceStatus } from '../api/sepoliaRpc';
 
 interface WalletDisplayProps {
   address: string;
@@ -11,9 +13,29 @@ interface WalletDisplayProps {
   privateKey: string;
   onWalletSaved: () => void;
   onLock: () => void;
+  registrationStatus?: WalletRegistrationStatus;
+  registrationMessage?: string | null;
+  onRetryRegistration?: () => void;
+  sepoliaBalanceStatus?: SepoliaBalanceStatus;
+  sepoliaBalanceEth?: string | null;
+  sepoliaBalanceError?: string | null;
+  onRefreshBalance?: () => void;
 }
 
-export function WalletDisplay({ address, mnemonic, privateKey, onWalletSaved, onLock }: WalletDisplayProps) {
+export function WalletDisplay({
+  address,
+  mnemonic,
+  privateKey,
+  onWalletSaved,
+  onLock,
+  registrationStatus = 'idle',
+  registrationMessage = null,
+  onRetryRegistration,
+  sepoliaBalanceStatus = 'idle',
+  sepoliaBalanceEth = null,
+  sepoliaBalanceError = null,
+  onRefreshBalance,
+}: WalletDisplayProps) {
   const words = mnemonic ? mnemonic.split(' ') : [];
   const [password, setPassword] = useState('');
   const [encryptionStatus, setEncryptionStatus] = useState<string | null>(null);
@@ -85,6 +107,74 @@ export function WalletDisplay({ address, mnemonic, privateKey, onWalletSaved, on
           <div className="bg-cv-surface-dark border border-cv-border rounded-xl p-4 font-mono text-sm text-cv-text-primary break-all shadow-inner">
             {address}
           </div>
+          {registrationStatus === 'syncing' && (
+            <p className="mt-2 text-xs text-cv-text-muted">
+              Registering public address with backend...
+            </p>
+          )}
+          {registrationStatus === 'registered' && (
+            <p className="mt-2 text-xs text-emerald-600">
+              Public address registered (unverified public record).
+            </p>
+          )}
+          {registrationStatus === 'error' && (
+            <div className="mt-2 flex items-center justify-between gap-2 text-xs text-cv-text-secondary">
+              <span>{registrationMessage ?? 'Backend unavailable — wallet remains active locally.'}</span>
+              {onRetryRegistration && (
+                <button
+                  type="button"
+                  onClick={onRetryRegistration}
+                  className="font-semibold text-cv-accent hover:underline shrink-0"
+                >
+                  Retry
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Sepolia Read-Only ETH Balance Section */}
+        <div className="bg-cv-surface-dark border border-cv-border rounded-xl p-4 flex items-center justify-between gap-4">
+          <div>
+            <span className="block text-xs font-semibold text-cv-text-muted uppercase tracking-widest mb-1">
+              Sepolia Testnet Balance
+            </span>
+            {sepoliaBalanceStatus === 'loading' && (
+              <p className="text-sm text-cv-text-secondary">Fetching balance via JSON-RPC...</p>
+            )}
+            {sepoliaBalanceStatus === 'loaded' && (
+              <p className="text-lg font-bold font-mono text-cv-text-primary">
+                {sepoliaBalanceEth ?? '0'} ETH
+              </p>
+            )}
+            {sepoliaBalanceStatus === 'unconfigured' && (
+              <p className="text-xs text-cv-text-secondary">
+                {sepoliaBalanceError ?? 'Balance unavailable — set VITE_SEPOLIA_RPC_URL to enable Sepolia RPC reads.'}
+              </p>
+            )}
+            {sepoliaBalanceStatus === 'error' && (
+              <p className="text-xs text-cv-text-secondary">
+                {sepoliaBalanceError ?? 'Sepolia RPC unavailable — balance not loaded.'}
+              </p>
+            )}
+            {sepoliaBalanceStatus === 'idle' && (
+              <p className="text-sm font-mono text-cv-text-muted">—</p>
+            )}
+          </div>
+          {onRefreshBalance && sepoliaBalanceStatus !== 'unconfigured' && (
+            <button
+              type="button"
+              onClick={onRefreshBalance}
+              disabled={sepoliaBalanceStatus === 'loading'}
+              className="px-3 py-1.5 rounded-lg border border-cv-border bg-cv-surface hover:bg-cv-surface-light text-xs font-semibold text-cv-accent disabled:opacity-50 disabled:cursor-not-allowed transition-colors shrink-0"
+            >
+              {sepoliaBalanceStatus === 'loading'
+                ? 'Checking...'
+                : sepoliaBalanceStatus === 'error'
+                  ? 'Retry'
+                  : 'Refresh'}
+            </button>
+          )}
         </div>
 
         {/* Security / Recovery Phrase Section */}

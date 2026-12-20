@@ -1,11 +1,20 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { ethers } from 'ethers';
 import { Header } from './components/Header';
 import { Button } from './components/Button';
 import { WalletDisplay } from './components/WalletDisplay';
+import { ImportWallet } from './components/ImportWallet';
+import { ExchangeView } from './components/ExchangeView';
 import { Card } from './components/Card';
 import { hasEncryptedWallet, removeEncryptedWallet, loadEncryptedWallet } from './crypto/walletStorage';
 import { decryptWallet } from './crypto/walletEncryption';
+import type { DerivedImportedWallet } from './crypto/walletImport';
+import { registerWalletNonBlocking } from './api/users';
+import type { WalletRegistrationStatus } from './api/users';
+import { fetchSepoliaEthBalanceNonBlocking } from './api/sepoliaRpc';
+import type { SepoliaBalanceStatus } from './api/sepoliaRpc';
+import { getNavItem } from './navigation';
+import type { NavDestination } from './navigation';
 
 interface WalletState {
   address: string;
@@ -16,9 +25,83 @@ interface WalletState {
 export default function App() {
   const [wallet, setWallet] = useState<WalletState | null>(null);
   const [hasSavedWallet, setHasSavedWallet] = useState(() => hasEncryptedWallet());
+  const [activePage, setActivePage] = useState<NavDestination>('wallet');
+  const [isImporting, setIsImporting] = useState(false);
   const [unlockPassword, setUnlockPassword] = useState('');
   const [isUnlocking, setIsUnlocking] = useState(false);
   const [unlockError, setUnlockError] = useState<string | null>(null);
+  const [registrationStatus, setRegistrationStatus] = useState<WalletRegistrationStatus>('idle');
+  const [registrationMessage, setRegistrationMessage] = useState<string | null>(null);
+  const [sepoliaBalanceStatus, setSepoliaBalanceStatus] = useState<SepoliaBalanceStatus>('idle');
+  const [sepoliaBalanceEth, setSepoliaBalanceEth] = useState<string | null>(null);
+  const [sepoliaBalanceError, setSepoliaBalanceError] = useState<string | null>(null);
+  const registrationRequestIdRef = useRef(0);
+  const balanceRequestIdRef = useRef(0);
+  const activeAddressRef = useRef<string | null>(null);
+
+  const syncPublicWalletRegistration = async (address: string) => {
+    const requestId = ++registrationRequestIdRef.current;
+    activeAddressRef.current = address;
+    setRegistrationStatus('syncing');
+    setRegistrationMessage(null);
+
+    const result = await registerWalletNonBlocking(address);
+
+    if (
+      registrationRequestIdRef.current !== requestId ||
+      activeAddressRef.current !== address
+    ) {
+      return;
+    }
+
+    if (result.status === 'registered') {
+      setRegistrationStatus('registered');
+      setRegistrationMessage(null);
+    } else {
+      setRegistrationStatus('error');
+      setRegistrationMessage(result.message);
+    }
+  };
+
+  const syncSepoliaBalance = async (address: string) => {
+    const requestId = ++balanceRequestIdRef.current;
+    activeAddressRef.current = address;
+    setSepoliaBalanceStatus('loading');
+    setSepoliaBalanceError(null);
+
+    const result = await fetchSepoliaEthBalanceNonBlocking(address);
+
+    if (
+      balanceRequestIdRef.current !== requestId ||
+      activeAddressRef.current !== address
+    ) {
+      return;
+    }
+
+    if (result.status === 'loaded') {
+      setSepoliaBalanceStatus('loaded');
+      setSepoliaBalanceEth(result.balance.formattedEth);
+      setSepoliaBalanceError(null);
+    } else if (result.status === 'unconfigured') {
+      setSepoliaBalanceStatus('unconfigured');
+      setSepoliaBalanceEth(null);
+      setSepoliaBalanceError(result.message);
+    } else {
+      setSepoliaBalanceStatus('error');
+      setSepoliaBalanceEth(null);
+      setSepoliaBalanceError(result.message);
+    }
+  };
+
+  const handleRetryRegistration = () => {
+    if (!wallet || registrationStatus === 'syncing') return;
+    void syncPublicWalletRegistration(wallet.address);
+  };
+
+  const handleRefreshBalance = () => {
+    if (!wallet || sepoliaBalanceStatus === 'loading') return;
+    void syncSepoliaBalance(wallet.address);
+  };
 
   const handleUnlock = async () => {
     if (!unlockPassword) return;
@@ -41,6 +124,8 @@ export default function App() {
         // mnemonic is not recoverable from private key
       });
       setHasSavedWallet(false); // Hide the unlock screen
+      void syncPublicWalletRegistration(restoredWallet.address);
+      void syncSepoliaBalance(restoredWallet.address);
     } catch (err) {
       console.error(err);
       setUnlockError("Unable to unlock wallet. Check your password or saved wallet data.");
@@ -51,6 +136,14 @@ export default function App() {
   };
 
   const handleLock = () => {
+    registrationRequestIdRef.current += 1;
+    balanceRequestIdRef.current += 1;
+    activeAddressRef.current = null;
+    setRegistrationStatus('idle');
+    setRegistrationMessage(null);
+    setSepoliaBalanceStatus('idle');
+    setSepoliaBalanceEth(null);
+    setSepoliaBalanceError(null);
     setWallet(null);
     if (hasEncryptedWallet()) {
       setHasSavedWallet(true);
@@ -65,18 +158,67 @@ export default function App() {
       mnemonic: newWallet.mnemonic!.phrase,
       privateKey: newWallet.privateKey
     });
+    void syncPublicWalletRegistration(newWallet.address);
+    void syncSepoliaBalance(newWallet.address);
   };
+
+  const handleImportComplete = (importedWallet: DerivedImportedWallet) => {
+    setWallet({
+      address: importedWallet.address,
+      privateKey: importedWallet.privateKey,
+    });
+    setHasSavedWallet(false);
+    setIsImporting(false);
+    setActivePage('wallet');
+    void syncPublicWalletRegistration(importedWallet.address);
+    void syncSepoliaBalance(importedWallet.address);
+  };
+
+  const handleNavigate = (destination: NavDestination) => {
+    setActivePage(destination);
+    if (destination === 'wallet' && isImporting) {
+      setIsImporting(false);
+    }
+  };
+
+  const activeNavItem = getNavItem(activePage);
 
   return (
     <div className="min-h-screen bg-cv-base text-cv-text-primary font-sans selection:bg-cv-accent/20 flex flex-col">
-      <Header />
+      <Header activePage={activePage} onNavigate={handleNavigate} />
 
       <main className="flex-1 flex flex-col items-center justify-center p-6 relative">
         {/* Subtle background atmosphere: Deep radial gradients */}
         <div className="absolute top-0 left-1/2 -translate-x-1/2 w-[800px] h-[600px] bg-cv-accent/5 rounded-[100%] blur-[120px] pointer-events-none -z-10"></div>
         <div className="absolute bottom-0 right-0 w-[600px] h-[600px] bg-cv-accent-blue/5 rounded-[100%] blur-[120px] pointer-events-none -z-10"></div>
 
-        {hasSavedWallet && !wallet ? (
+        {activePage === 'exchange' ? (
+          <ExchangeView
+            walletAddress={wallet?.address ?? null}
+            onNavigateToWallet={() => handleNavigate('wallet')}
+          />
+        ) : activePage !== 'wallet' ? (
+          <Card className="max-w-lg w-full text-center py-10 animate-in fade-in slide-in-from-bottom-4">
+            <span className="inline-block px-3 py-1 rounded-full border border-cv-accent/30 bg-cv-accent/10 text-cv-accent text-xs font-semibold uppercase tracking-widest mb-4">
+              Coming Soon
+            </span>
+            <h2 className="text-2xl font-bold text-cv-text-primary mb-2">{activeNavItem.title}</h2>
+            <p className="text-sm text-cv-text-secondary mb-6">{activeNavItem.description}</p>
+            {wallet && (
+              <p className="text-xs text-cv-text-muted mb-6 font-mono break-all">
+                Active wallet preserved in memory: {wallet.address}
+              </p>
+            )}
+            <Button onClick={() => handleNavigate('wallet')} variant="primary">
+              Back to Wallet
+            </Button>
+          </Card>
+        ) : isImporting && !wallet ? (
+          <ImportWallet
+            onImportComplete={handleImportComplete}
+            onCancel={() => setIsImporting(false)}
+          />
+        ) : hasSavedWallet && !wallet ? (
           <Card className="max-w-md w-full text-center py-10 animate-in fade-in slide-in-from-bottom-4">
             <div className="w-16 h-16 mx-auto bg-cv-accent/10 rounded-2xl flex items-center justify-center mb-6 border border-cv-accent/20">
               <svg className="w-8 h-8 text-cv-accent" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -139,7 +281,11 @@ export default function App() {
               <Button onClick={createWallet} variant="primary" className="w-full sm:w-auto min-w-[200px]">
                 Create New Wallet
               </Button>
-              <Button variant="outline" className="w-full sm:w-auto min-w-[200px]" disabled>
+              <Button
+                onClick={() => setIsImporting(true)}
+                variant="outline"
+                className="w-full sm:w-auto min-w-[200px]"
+              >
                 Import Existing
               </Button>
             </div>
@@ -166,6 +312,13 @@ export default function App() {
             privateKey={wallet.privateKey} 
             onWalletSaved={() => setHasSavedWallet(true)}
             onLock={handleLock}
+            registrationStatus={registrationStatus}
+            registrationMessage={registrationMessage}
+            onRetryRegistration={handleRetryRegistration}
+            sepoliaBalanceStatus={sepoliaBalanceStatus}
+            sepoliaBalanceEth={sepoliaBalanceEth}
+            sepoliaBalanceError={sepoliaBalanceError}
+            onRefreshBalance={handleRefreshBalance}
           />
         )}
       </main>
