@@ -35,10 +35,10 @@ export const NAV_ITEMS: readonly NavItem[] = [
   {
     id: 'portfolio',
     label: 'Portfolio',
-    implemented: false,
+    implemented: true,
     title: 'Token Portfolio',
     description:
-      'Live Sepolia token balances and historical trade activity will be added in an upcoming milestone.',
+      'View your Sepolia ETH balance, active off-chain orders, and settlement contract status.',
   },
 ] as const;
 

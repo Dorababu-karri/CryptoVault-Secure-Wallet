@@ -5,6 +5,7 @@ import { Button } from './components/Button';
 import { WalletDisplay } from './components/WalletDisplay';
 import { ImportWallet } from './components/ImportWallet';
 import { ExchangeView } from './components/ExchangeView';
+import { PortfolioView } from './components/PortfolioView';
 import { Card } from './components/Card';
 import { hasEncryptedWallet, removeEncryptedWallet, loadEncryptedWallet } from './crypto/walletStorage';
 import { decryptWallet } from './crypto/walletEncryption';
@@ -15,6 +16,7 @@ import { fetchSepoliaEthBalanceNonBlocking } from './api/sepoliaRpc';
 import type { SepoliaBalanceStatus } from './api/sepoliaRpc';
 import { getNavItem } from './navigation';
 import type { NavDestination } from './navigation';
+import { signCancelOrder, signLimitOrder } from './crypto/orderSigning';
 
 interface WalletState {
   address: string;
@@ -181,6 +183,28 @@ export default function App() {
     }
   };
 
+  const handleSignLimitOrder = async (params: {
+    pair: 'ETH/USDC';
+    side: 'BUY' | 'SELL';
+    price: string;
+    amount: string;
+  }) => {
+    if (!wallet) {
+      throw new Error('Unlock a wallet before signing an order.');
+    }
+    return signLimitOrder(wallet.privateKey, {
+      walletAddress: wallet.address,
+      ...params,
+    });
+  };
+
+  const handleSignCancelOrder = async (orderId: string) => {
+    if (!wallet) {
+      throw new Error('Unlock a wallet before signing a cancellation.');
+    }
+    return signCancelOrder(wallet.privateKey, orderId, wallet.address);
+  };
+
   const activeNavItem = getNavItem(activePage);
 
   return (
@@ -196,6 +220,19 @@ export default function App() {
           <ExchangeView
             walletAddress={wallet?.address ?? null}
             onNavigateToWallet={() => handleNavigate('wallet')}
+            onSignLimitOrder={handleSignLimitOrder}
+            onSignCancelOrder={handleSignCancelOrder}
+          />
+        ) : activePage === 'portfolio' ? (
+          <PortfolioView
+            walletAddress={wallet?.address ?? null}
+            registrationStatus={registrationStatus}
+            sepoliaBalanceStatus={sepoliaBalanceStatus}
+            sepoliaBalanceEth={sepoliaBalanceEth}
+            sepoliaBalanceError={sepoliaBalanceError}
+            onRefreshBalance={handleRefreshBalance}
+            onNavigateToWallet={() => handleNavigate('wallet')}
+            onNavigateToExchange={() => handleNavigate('exchange')}
           />
         ) : activePage !== 'wallet' ? (
           <Card className="max-w-lg w-full text-center py-10 animate-in fade-in slide-in-from-bottom-4">

@@ -139,11 +139,19 @@ async function runTests() {
       logger: silentLogger,
     });
 
+    const expectedMigrations = [
+      '001_create_users_table.sql',
+      '002_add_wallet_address.sql',
+      '003_create_orders_table.sql',
+      '004_add_order_signatures.sql',
+      '005_add_settlement_tracking.sql',
+    ].join(',');
+
     assert(
       state1.migrationsTableCreated &&
-        firstRun.applied.join(',') === '001_create_users_table.sql,002_add_wallet_address.sql' &&
+        firstRun.applied.join(',') === expectedMigrations &&
         firstRun.skipped.length === 0,
-      'Applies real migrations 001 and 002 in order and records them in schema_migrations'
+      'Applies real migrations 001 through 005 in order and records them in schema_migrations'
     );
     assert(
       mock1.getCounts().getClientCalls === 1 && mock1.getCounts().releaseCalls === 1,
@@ -158,7 +166,7 @@ async function runTests() {
 
     assert(
       secondRun.applied.length === 0 &&
-        secondRun.skipped.join(',') === '001_create_users_table.sql,002_add_wallet_address.sql',
+        secondRun.skipped.join(',') === expectedMigrations,
       'Skips previously applied migrations on subsequent runs'
     );
 

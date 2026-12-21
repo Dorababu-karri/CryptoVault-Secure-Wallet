@@ -11,8 +11,11 @@ export interface PublicOrderRecord {
   amount: string;
   remainingAmount: string;
   status: OrderStatus;
+  signed: boolean;
   createdAt: string;
 }
+
+export type SettlementStatus = 'PENDING' | 'SUBMITTED' | 'SETTLED' | 'FAILED';
 
 export interface PublicOrderMatchRecord {
   id: string;
@@ -23,6 +26,9 @@ export interface PublicOrderMatchRecord {
   amount: string;
   buyerAddress: string;
   sellerAddress: string;
+  settlementStatus: SettlementStatus;
+  settlementTxHash: string | null;
+  settledAt: string | null;
   createdAt: string;
 }
 
@@ -39,6 +45,15 @@ export interface PlaceOrderRequest {
   side: OrderSide;
   price: string;
   amount: string;
+  nonce: string;
+  expiry: number;
+  signature: string;
+}
+
+export interface CancelOrderRequest {
+  walletAddress: string;
+  nonce: string;
+  signature: string;
 }
 
 export interface PlaceOrderResponse {
@@ -48,6 +63,7 @@ export interface PlaceOrderResponse {
 
 const ETHEREUM_ADDRESS_REGEX = /^0x[0-9a-fA-F]{40}$/;
 const POSITIVE_DECIMAL_REGEX = /^\d+(?:\.\d{1,8})?$/;
+const SIGNATURE_REGEX = /^0x[0-9a-fA-F]{130}$/;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -64,7 +80,18 @@ function parseOrderRecord(raw: unknown): PublicOrderRecord {
     throw new Error('Malformed order record from server.');
   }
 
-  const { id, walletAddress, pair, side, price, amount, remainingAmount, status, createdAt } = raw;
+  const {
+    id,
+    walletAddress,
+    pair,
+    side,
+    price,
+    amount,
+    remainingAmount,
+    status,
+    signed,
+    createdAt,
+  } = raw;
   if (
     typeof id !== 'string' ||
     typeof walletAddress !== 'string' ||
@@ -88,6 +115,7 @@ function parseOrderRecord(raw: unknown): PublicOrderRecord {
     amount,
     remainingAmount,
     status,
+    signed: Boolean(signed),
     createdAt,
   };
 }
@@ -106,6 +134,9 @@ function parseMatchRecord(raw: unknown): PublicOrderMatchRecord {
     amount,
     buyerAddress,
     sellerAddress,
+    settlementStatus,
+    settlementTxHash,
+    settledAt,
     createdAt,
   } = raw;
 
@@ -123,6 +154,13 @@ function parseMatchRecord(raw: unknown): PublicOrderMatchRecord {
     throw new Error('Match record missing required fields.');
   }
 
+  const validSettlementStatus: SettlementStatus =
+    settlementStatus === 'SUBMITTED' ||
+    settlementStatus === 'SETTLED' ||
+    settlementStatus === 'FAILED'
+      ? settlementStatus
+      : 'PENDING';
+
   return {
     id,
     buyOrderId,
@@ -132,6 +170,9 @@ function parseMatchRecord(raw: unknown): PublicOrderMatchRecord {
     amount,
     buyerAddress,
     sellerAddress,
+    settlementStatus: validSettlementStatus,
+    settlementTxHash: typeof settlementTxHash === 'string' ? settlementTxHash : null,
+    settledAt: typeof settledAt === 'string' ? settledAt : null,
     createdAt,
   };
 }
@@ -175,8 +216,8 @@ export async function fetchOrderBook(
 }
 
 /**
- * Submits strictly public limit order fields (`walletAddress`, `pair`, `side`, `price`, `amount`)
- * to the off-chain matching engine. Never accepts or sends private keys, mnemonics, or passwords.
+ * Submits strictly public EIP-712 signed limit order fields to the off-chain
+ * matching engine. Never accepts or sends private keys, mnemonics, or passwords.
  */
 export async function placeLimitOrder(
   request: PlaceOrderRequest,
@@ -191,6 +232,9 @@ export async function placeLimitOrder(
   if (!isPositiveDecimalString(request.amount)) {
     throw new Error('Enter a valid positive ETH amount (up to 8 decimal places).');
   }
+  if (!SIGNATURE_REGEX.test(request.signature)) {
+    throw new Error('A valid EIP-712 order signature is required.');
+  }
 
   const payload = {
     walletAddress: request.walletAddress,
@@ -198,6 +242,9 @@ export async function placeLimitOrder(
     side: request.side,
     price: request.price.trim(),
     amount: request.amount.trim(),
+    nonce: request.nonce,
+    expiry: request.expiry,
+    signature: request.signature,
   };
 
   const response = await fetchImpl('/api/orders', {
@@ -233,17 +280,24 @@ export async function placeLimitOrder(
 
 export async function cancelLimitOrder(
   orderId: string,
-  walletAddress: string,
+  request: CancelOrderRequest,
   fetchImpl: typeof fetch = fetch
 ): Promise<PublicOrderRecord> {
-  if (!ETHEREUM_ADDRESS_REGEX.test(walletAddress)) {
+  if (!ETHEREUM_ADDRESS_REGEX.test(request.walletAddress)) {
     throw new Error('A valid active wallet address is required.');
+  }
+  if (!SIGNATURE_REGEX.test(request.signature)) {
+    throw new Error('A valid EIP-712 cancellation signature is required.');
   }
 
   const response = await fetchImpl(`/api/orders/${encodeURIComponent(orderId)}`, {
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ walletAddress }),
+    body: JSON.stringify({
+      walletAddress: request.walletAddress,
+      nonce: request.nonce,
+      signature: request.signature,
+    }),
   });
 
   let parsed: unknown;

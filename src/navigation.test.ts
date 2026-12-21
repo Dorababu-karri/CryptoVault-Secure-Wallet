@@ -22,17 +22,16 @@ function runNavigationTests() {
     'NAV_ITEMS exposes Wallet, Exchange, Pools, and Portfolio destinations'
   );
 
-  const walletItem = getNavItem('wallet');
-  assert(walletItem.implemented === true && walletItem.label === 'Wallet', 'Wallet destination is implemented');
-
-  const unimplemented: NavDestination[] = ['exchange', 'pools', 'portfolio'];
-  for (const dest of unimplemented) {
+  for (const dest of ['wallet', 'exchange', 'portfolio'] as NavDestination[]) {
     const item = getNavItem(dest);
-    assert(
-      item.id === dest && item.implemented === false && item.description.length > 0,
-      `${item.label} destination reports unimplemented Coming Soon state`
-    );
+    assert(item.implemented === true, `${item.label} destination is implemented`);
   }
+
+  const poolsItem = getNavItem('pools');
+  assert(
+    poolsItem.id === 'pools' && poolsItem.implemented === false && poolsItem.description.length > 0,
+    'Pools destination reports unimplemented Coming Soon state'
+  );
 
   const fallback = getNavItem('unknown' as NavDestination);
   assert(fallback.id === 'wallet', 'Unknown navigation destination falls back reliably to Wallet home');

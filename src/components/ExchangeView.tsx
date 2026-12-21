@@ -3,17 +3,33 @@ import { Card } from './Card';
 import { Button } from './Button';
 import { cancelLimitOrder, fetchOrderBook, placeLimitOrder } from '../api/orders';
 import type { OrderBookSnapshot, OrderSide } from '../api/orders';
+import type {
+  SignedCancelOrderPayload,
+  SignedLimitOrderPayload,
+} from '../crypto/orderSigning';
 
 interface ExchangeViewProps {
   walletAddress: string | null;
   onNavigateToWallet: () => void;
+  onSignLimitOrder: (params: {
+    pair: 'ETH/USDC';
+    side: OrderSide;
+    price: string;
+    amount: string;
+  }) => Promise<SignedLimitOrderPayload>;
+  onSignCancelOrder: (orderId: string) => Promise<SignedCancelOrderPayload>;
 }
 
 function shortenAddress(address: string): string {
   return `${address.slice(0, 6)}...${address.slice(-4)}`;
 }
 
-export function ExchangeView({ walletAddress, onNavigateToWallet }: ExchangeViewProps) {
+export function ExchangeView({
+  walletAddress,
+  onNavigateToWallet,
+  onSignLimitOrder,
+  onSignCancelOrder,
+}: ExchangeViewProps) {
   const [book, setBook] = useState<OrderBookSnapshot>({
     pair: 'ETH/USDC',
     bids: [],
@@ -85,21 +101,22 @@ export function ExchangeView({ walletAddress, onNavigateToWallet }: ExchangeView
     setOrderNotice(null);
     setIsSubmitting(true);
     try {
-      const result = await placeLimitOrder({
-        walletAddress,
+      const signedOrder = await onSignLimitOrder({
         pair: 'ETH/USDC',
         side,
-        price,
-        amount,
+        price: price.trim(),
+        amount: amount.trim(),
       });
+
+      const result = await placeLimitOrder(signedOrder);
 
       const matchCount = result.matches.length;
       const summary =
         matchCount > 0
-          ? `Order ${result.order.status.toLowerCase()} with ${matchCount} off-chain match${
+          ? `Signed order ${result.order.status.toLowerCase()} with ${matchCount} off-chain match${
               matchCount > 1 ? 'es' : ''
             }.`
-          : `Limit ${result.order.side} order placed in off-chain order book.`;
+          : `Signed limit ${result.order.side} order placed in off-chain order book.`;
 
       setOrderNotice({ type: 'success', text: summary });
       setPrice('');
@@ -108,7 +125,7 @@ export function ExchangeView({ walletAddress, onNavigateToWallet }: ExchangeView
     } catch (err) {
       setOrderNotice({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Unable to place limit order.',
+        text: err instanceof Error ? err.message : 'Unable to sign or place limit order.',
       });
     } finally {
       setIsSubmitting(false);
@@ -121,13 +138,17 @@ export function ExchangeView({ walletAddress, onNavigateToWallet }: ExchangeView
     setOrderNotice(null);
     setCancellingId(orderId);
     try {
-      await cancelLimitOrder(orderId, walletAddress);
-      setOrderNotice({ type: 'success', text: 'Order cancelled off-chain with zero gas fees.' });
+      const signedCancel = await onSignCancelOrder(orderId);
+      await cancelLimitOrder(orderId, signedCancel);
+      setOrderNotice({
+        type: 'success',
+        text: 'Order cancelled off-chain with EIP-712 signature (zero gas).',
+      });
       await loadBook();
     } catch (err) {
       setOrderNotice({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Unable to cancel order.',
+        text: err instanceof Error ? err.message : 'Unable to sign or cancel order.',
       });
     } finally {
       setCancellingId(null);
@@ -158,11 +179,11 @@ export function ExchangeView({ walletAddress, onNavigateToWallet }: ExchangeView
           <div className="flex items-center gap-3">
             <h1 className="text-2xl font-bold text-cv-text-primary">ETH / USDC Order Book</h1>
             <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold border border-cv-accent/30 bg-cv-accent/10 text-cv-accent">
-              Off-Chain Matching · Zero Gas
+              EIP-712 Signed · Zero Gas
             </span>
           </div>
           <p className="text-xs text-cv-text-secondary mt-1">
-            Price-time FIFO matching in PostgreSQL. EIP-712 cryptographic signing &amp; on-chain settlement arrive in later milestones.
+            Client-side EIP-712 typed-data signatures verified off-chain before FIFO matching. On-chain settlement arrives next.
           </p>
         </div>
 
@@ -404,7 +425,7 @@ export function ExchangeView({ walletAddress, onNavigateToWallet }: ExchangeView
               </Button>
 
               <p className="text-[11px] text-cv-text-muted">
-                Private keys never leave your browser. Orders match off-chain before EIP-712 signing and on-chain settlement milestones.
+                Orders are signed locally with EIP-712 in browser memory. Private keys never leave your device.
               </p>
 
               {/* Active Maker Open Orders */}
