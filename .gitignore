@@ -1,3 +1,15 @@
+# ---------- Secrets (never commit) ----------
+.env
+.env.*
+!.env.example
+
+# ---------- Node (frontend, backend, contracts) ----------
+node_modules/
+dist/
+dist-ssr/
+*.local
+*.tsbuildinfo
+
 # Logs
 logs
 *.log
@@ -7,12 +19,20 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-node_modules
-dist
-dist-ssr
-*.local
+# ---------- Hardhat (contracts) ----------
+contracts/artifacts/
+contracts/cache/
+contracts/typechain-types/
+contracts/coverage/
+contracts/coverage.json
 
-# Editor directories and files
+# ---------- Python (rag) ----------
+.venv/
+__pycache__/
+*.pyc
+rag/chroma_db/
+
+# ---------- Editor / OS ----------
 .vscode/*
 !.vscode/extensions.json
 .idea
@@ -23,8 +43,6 @@ dist-ssr
 *.sln
 *.sw?
 
-.env
-server/.env
-
-# Markdown files
+# ---------- Markdown (kept out of the repo, except the AI knowledge base) ----------
 *.md
+!rag/docs/cryptovault_knowledge.md
