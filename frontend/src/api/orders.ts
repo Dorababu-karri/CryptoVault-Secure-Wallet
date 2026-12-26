@@ -1,15 +1,27 @@
+import type { TradingPair } from '../contracts/tokens';
+
 export type OrderSide = 'BUY' | 'SELL';
 export type OrderStatus = 'OPEN' | 'PARTIAL' | 'FILLED' | 'CANCELLED';
-export type TradingPair = 'ETH/USDC';
+export type { TradingPair };
 
 export interface PublicOrderRecord {
   id: string;
   walletAddress: string;
+  maker: string;
   pair: TradingPair;
   side: OrderSide;
+  isBuy: boolean;
+  baseToken: string;
+  quoteToken: string;
+  verifyingContract: string;
   price: string;
   amount: string;
   remainingAmount: string;
+  priceRaw: string;
+  amountRaw: string;
+  remainingAmountRaw: string;
+  nonce: string;
+  expiry: number;
   status: OrderStatus;
   signed: boolean;
   createdAt: string;
@@ -24,6 +36,8 @@ export interface PublicOrderMatchRecord {
   pair: TradingPair;
   price: string;
   amount: string;
+  priceRaw: string;
+  amountRaw: string;
   buyerAddress: string;
   sellerAddress: string;
   settlementStatus: SettlementStatus;
@@ -34,25 +48,29 @@ export interface PublicOrderMatchRecord {
 
 export interface OrderBookSnapshot {
   pair: TradingPair;
+  verifyingContract?: string;
   bids: PublicOrderRecord[];
   asks: PublicOrderRecord[];
   recentMatches: PublicOrderMatchRecord[];
 }
 
 export interface PlaceOrderRequest {
-  walletAddress: string;
-  pair: TradingPair;
-  side: OrderSide;
-  price: string;
+  maker: string;
+  baseToken: string;
+  quoteToken: string;
+  isBuy: boolean;
   amount: string;
+  price: string;
   nonce: string;
   expiry: number;
+  verifyingContract: string;
   signature: string;
 }
 
 export interface CancelOrderRequest {
-  walletAddress: string;
+  maker: string;
   nonce: string;
+  verifyingContract: string;
   signature: string;
 }
 
@@ -62,17 +80,17 @@ export interface PlaceOrderResponse {
 }
 
 const ETHEREUM_ADDRESS_REGEX = /^0x[0-9a-fA-F]{40}$/;
-const POSITIVE_DECIMAL_REGEX = /^\d+(?:\.\d{1,8})?$/;
+const UINT256_REGEX = /^\d+$/;
 const SIGNATURE_REGEX = /^0x[0-9a-fA-F]{130}$/;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isPositiveDecimalString(value: string): boolean {
+function isPositiveUint256String(value: string): boolean {
   const trimmed = value.trim();
-  if (!POSITIVE_DECIMAL_REGEX.test(trimmed)) return false;
-  return Number(trimmed) > 0;
+  if (!UINT256_REGEX.test(trimmed)) return false;
+  return BigInt(trimmed) > 0n;
 }
 
 function parseOrderRecord(raw: unknown): PublicOrderRecord {
@@ -83,11 +101,21 @@ function parseOrderRecord(raw: unknown): PublicOrderRecord {
   const {
     id,
     walletAddress,
+    maker,
     pair,
     side,
+    isBuy,
+    baseToken,
+    quoteToken,
+    verifyingContract,
     price,
     amount,
     remainingAmount,
+    priceRaw,
+    amountRaw,
+    remainingAmountRaw,
+    nonce,
+    expiry,
     status,
     signed,
     createdAt,
@@ -95,7 +123,7 @@ function parseOrderRecord(raw: unknown): PublicOrderRecord {
   if (
     typeof id !== 'string' ||
     typeof walletAddress !== 'string' ||
-    pair !== 'ETH/USDC' ||
+    pair !== 'cvWETH/cvUSDC' ||
     (side !== 'BUY' && side !== 'SELL') ||
     typeof price !== 'string' ||
     typeof amount !== 'string' ||
@@ -109,11 +137,21 @@ function parseOrderRecord(raw: unknown): PublicOrderRecord {
   return {
     id,
     walletAddress,
+    maker: typeof maker === 'string' ? maker : walletAddress,
     pair,
     side,
+    isBuy: typeof isBuy === 'boolean' ? isBuy : side === 'BUY',
+    baseToken: typeof baseToken === 'string' ? baseToken : '',
+    quoteToken: typeof quoteToken === 'string' ? quoteToken : '',
+    verifyingContract: typeof verifyingContract === 'string' ? verifyingContract : '',
     price,
     amount,
     remainingAmount,
+    priceRaw: typeof priceRaw === 'string' ? priceRaw : '0',
+    amountRaw: typeof amountRaw === 'string' ? amountRaw : '0',
+    remainingAmountRaw: typeof remainingAmountRaw === 'string' ? remainingAmountRaw : '0',
+    nonce: typeof nonce === 'string' ? nonce : '0',
+    expiry: typeof expiry === 'number' ? expiry : 0,
     status,
     signed: Boolean(signed),
     createdAt,
@@ -132,6 +170,8 @@ function parseMatchRecord(raw: unknown): PublicOrderMatchRecord {
     pair,
     price,
     amount,
+    priceRaw,
+    amountRaw,
     buyerAddress,
     sellerAddress,
     settlementStatus,
@@ -144,7 +184,7 @@ function parseMatchRecord(raw: unknown): PublicOrderMatchRecord {
     typeof id !== 'string' ||
     typeof buyOrderId !== 'string' ||
     typeof sellOrderId !== 'string' ||
-    pair !== 'ETH/USDC' ||
+    pair !== 'cvWETH/cvUSDC' ||
     typeof price !== 'string' ||
     typeof amount !== 'string' ||
     typeof buyerAddress !== 'string' ||
@@ -168,6 +208,8 @@ function parseMatchRecord(raw: unknown): PublicOrderMatchRecord {
     pair,
     price,
     amount,
+    priceRaw: typeof priceRaw === 'string' ? priceRaw : '0',
+    amountRaw: typeof amountRaw === 'string' ? amountRaw : '0',
     buyerAddress,
     sellerAddress,
     settlementStatus: validSettlementStatus,
@@ -178,7 +220,7 @@ function parseMatchRecord(raw: unknown): PublicOrderMatchRecord {
 }
 
 export async function fetchOrderBook(
-  pair: TradingPair = 'ETH/USDC',
+  pair: TradingPair = 'cvWETH/cvUSDC',
   fetchImpl: typeof fetch = fetch
 ): Promise<OrderBookSnapshot> {
   const response = await fetchImpl(`/api/orders?pair=${encodeURIComponent(pair)}`);
@@ -199,7 +241,7 @@ export async function fetchOrderBook(
 
   if (
     !isPlainObject(parsed) ||
-    parsed.pair !== 'ETH/USDC' ||
+    parsed.pair !== 'cvWETH/cvUSDC' ||
     !Array.isArray(parsed.bids) ||
     !Array.isArray(parsed.asks) ||
     !Array.isArray(parsed.recentMatches)
@@ -209,6 +251,8 @@ export async function fetchOrderBook(
 
   return {
     pair: parsed.pair,
+    verifyingContract:
+      typeof parsed.verifyingContract === 'string' ? parsed.verifyingContract : undefined,
     bids: parsed.bids.map(parseOrderRecord),
     asks: parsed.asks.map(parseOrderRecord),
     recentMatches: parsed.recentMatches.map(parseMatchRecord),
@@ -216,34 +260,46 @@ export async function fetchOrderBook(
 }
 
 /**
- * Submits strictly public EIP-712 signed limit order fields to the off-chain
+ * Submits strictly public EIP-712 signed contract Order fields to the off-chain
  * matching engine. Never accepts or sends private keys, mnemonics, or passwords.
  */
 export async function placeLimitOrder(
   request: PlaceOrderRequest,
   fetchImpl: typeof fetch = fetch
 ): Promise<PlaceOrderResponse> {
-  if (!ETHEREUM_ADDRESS_REGEX.test(request.walletAddress)) {
+  if (!ETHEREUM_ADDRESS_REGEX.test(request.maker)) {
     throw new Error('A valid active wallet address is required.');
   }
-  if (!isPositiveDecimalString(request.price)) {
-    throw new Error('Enter a valid positive limit price (up to 8 decimal places).');
+  if (
+    !ETHEREUM_ADDRESS_REGEX.test(request.baseToken) ||
+    !ETHEREUM_ADDRESS_REGEX.test(request.quoteToken) ||
+    !ETHEREUM_ADDRESS_REGEX.test(request.verifyingContract)
+  ) {
+    throw new Error('Valid contract addresses are required for order signing.');
   }
-  if (!isPositiveDecimalString(request.amount)) {
-    throw new Error('Enter a valid positive ETH amount (up to 8 decimal places).');
+  if (!isPositiveUint256String(request.price)) {
+    throw new Error('Enter a valid positive limit price.');
+  }
+  if (!isPositiveUint256String(request.amount)) {
+    throw new Error('Enter a valid positive token amount.');
+  }
+  if (!UINT256_REGEX.test(request.nonce.trim())) {
+    throw new Error('A valid uint256 order nonce is required.');
   }
   if (!SIGNATURE_REGEX.test(request.signature)) {
     throw new Error('A valid EIP-712 order signature is required.');
   }
 
   const payload = {
-    walletAddress: request.walletAddress,
-    pair: request.pair,
-    side: request.side,
-    price: request.price.trim(),
+    maker: request.maker,
+    baseToken: request.baseToken,
+    quoteToken: request.quoteToken,
+    isBuy: request.isBuy,
     amount: request.amount.trim(),
-    nonce: request.nonce,
+    price: request.price.trim(),
+    nonce: request.nonce.trim(),
     expiry: request.expiry,
+    verifyingContract: request.verifyingContract,
     signature: request.signature,
   };
 
@@ -283,8 +339,14 @@ export async function cancelLimitOrder(
   request: CancelOrderRequest,
   fetchImpl: typeof fetch = fetch
 ): Promise<PublicOrderRecord> {
-  if (!ETHEREUM_ADDRESS_REGEX.test(request.walletAddress)) {
+  if (!ETHEREUM_ADDRESS_REGEX.test(request.maker)) {
     throw new Error('A valid active wallet address is required.');
+  }
+  if (!ETHEREUM_ADDRESS_REGEX.test(request.verifyingContract)) {
+    throw new Error('A valid settlement verifyingContract address is required.');
+  }
+  if (!UINT256_REGEX.test(request.nonce.trim())) {
+    throw new Error('A valid uint256 cancellation nonce is required.');
   }
   if (!SIGNATURE_REGEX.test(request.signature)) {
     throw new Error('A valid EIP-712 cancellation signature is required.');
@@ -294,8 +356,9 @@ export async function cancelLimitOrder(
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      walletAddress: request.walletAddress,
-      nonce: request.nonce,
+      maker: request.maker,
+      nonce: request.nonce.trim(),
+      verifyingContract: request.verifyingContract,
       signature: request.signature,
     }),
   });

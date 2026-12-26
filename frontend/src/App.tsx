@@ -17,6 +17,7 @@ import { fetchSepoliaEthBalanceNonBlocking } from './api/sepoliaRpc';
 import type { SepoliaBalanceStatus } from './api/sepoliaRpc';
 import { getNavItem } from './config/navigation';
 import type { NavDestination } from './config/navigation';
+import type { TradingPair } from './contracts/tokens';
 import { signCancelOrder, signLimitOrder } from './crypto/orderSigning';
 
 interface WalletState {
@@ -185,7 +186,7 @@ export default function App() {
   };
 
   const handleSignLimitOrder = async (params: {
-    pair: 'ETH/USDC';
+    pair: TradingPair;
     side: 'BUY' | 'SELL';
     price: string;
     amount: string;

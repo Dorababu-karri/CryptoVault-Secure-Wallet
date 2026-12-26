@@ -145,13 +145,14 @@ async function runTests() {
       '003_create_orders_table.sql',
       '004_add_order_signatures.sql',
       '005_add_settlement_tracking.sql',
+      '006_align_onchain_order_format.sql',
     ].join(',');
 
     assert(
       state1.migrationsTableCreated &&
         firstRun.applied.join(',') === expectedMigrations &&
         firstRun.skipped.length === 0,
-      'Applies real migrations 001 through 005 in order and records them in schema_migrations'
+      'Applies real migrations 001 through 006 in order and records them in schema_migrations'
     );
     assert(
       mock1.getCounts().getClientCalls === 1 && mock1.getCounts().releaseCalls === 1,

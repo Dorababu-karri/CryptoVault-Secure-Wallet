@@ -22,7 +22,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
     implemented: true,
     title: 'Hybrid DEX Exchange',
     description:
-      'Off-chain ETH/USDC limit order book and deterministic FIFO matching engine with zero gas fees.',
+      'Off-chain cvWETH/cvUSDC limit order book signed with the on-chain EIP-712 settlement Order format.',
   },
   {
     id: 'pools',

@@ -65,23 +65,26 @@ configured, the balance shows as unavailable; this is expected and not an error.
 ## Trading
 
 ### Order book
-The market is ETH/USDC. Buy orders (bids) and sell orders (asks) are shown separately with price,
-amount and total.
+The first live market is `cvWETH/cvUSDC` on Ethereum Sepolia:
+- `CryptoVaultSettlement`: `0xa9270105EC4604CDEdcac465aa98f1373495F990`
+- `cvWETH` (18 decimals): `0x62F4fD4aa813AB16592b71a5F4558eD306E6861F`
+- `cvUSDC` (6 decimals): `0xf0A981bBe30cD282bCFfe8deC7cE76Be0A2cC1Ca`
+
+Buy orders (bids) and sell orders (asks) are shown separately with price, amount and total.
 
 ### Placing a limit order
 1. Open Exchange, choose Buy or Sell, enter price and amount.
-2. Your wallet signs the order locally with EIP-712. The signed data includes your address, pair,
-   side, price, amount, a random nonce and an expiry 24 hours ahead.
+2. Your wallet signs the order locally with EIP-712 using the exact settlement contract `Order` struct (`maker`, `baseToken`, `quoteToken`, `isBuy`, `amount`, `price`, `nonce`, `expiry`) bound to Sepolia `chainId` (`11155111`) and `verifyingContract` (`0xa9270105EC4604CDEdcac465aa98f1373495F990`).
 3. Only the public order and the signature are sent to the backend.
 4. The backend recovers the signer from the signature. It rejects the order if the signer does not
-   match (HTTP 401), if it has expired (HTTP 400) or if the nonce was already used (HTTP 409).
+   match (HTTP 401), if `verifyingContract`, token pair, or expiry is invalid (HTTP 400), or if the nonce was already used (HTTP 409).
 
 ### Matching
 - Price-time priority: the highest bid and the lowest ask go first; at the same price the earlier order wins.
-- A buy matches a sell when the buy price is greater than or equal to the sell price.
+- A buy matches a sell when the buy price is greater than or equal to the sell price, and executes at the seller's limit price.
 - Partial fills are supported; the remaining amount stays open.
 - You cannot trade against your own orders (self-trade prevention).
-- Amounts use exact integer arithmetic (8 decimal places) to avoid rounding errors.
+- Amounts and prices use exact `uint256` integer arithmetic (`18` decimals for `cvWETH`, `6` decimals for `cvUSDC`) to avoid rounding errors.
 
 ### Matched is not settled
 A match only means two orders are compatible. Tokens move only when the settlement contract executes
@@ -90,7 +93,7 @@ on-chain and the transaction is confirmed. Settlement status values: pending, su
 ### Cancelling
 Cancelling an order also requires an EIP-712 signature from your wallet, so only the order owner can cancel.
 
-## On-chain settlement (contract written, not yet deployed)
+## On-chain settlement (deployed on Ethereum Sepolia)
 
 CryptoVaultSettlement.sol settleMatchedOrders():
 1. Checks sides, matching tokens, no self-trade, buy price >= sell price, and expiry.
@@ -130,14 +133,9 @@ You can look it up on a Sepolia block explorer such as sepolia.etherscan.io.
 ## Implemented vs planned
 
 Implemented: wallet create/import/encrypt/unlock/lock, public wallet registration, Sepolia ETH
-balance, EIP-712 order signing and backend verification, off-chain order book and matching engine,
-settlement status tracking API, portfolio view, local RAG assistant service.
+balance, Sepolia deployment of `CryptoVaultSettlement`, `cvWETH`, and `cvUSDC`, unified EIP-712 contract `Order` signing across frontend/backend/contract, off-chain order book and seller-price matching engine, settlement status tracking API, portfolio view, local RAG assistant service.
 
-Written but not deployed: settlement contract, test ERC-20 tokens (cvWETH, cvUSDC), Hardhat tests.
-
-Planned: aligning the off-chain order format with the contract format, DemoCoin (DCT/USDC market),
-ERC-20 balance and approval screens, order reservations, selective gas relayer, blockchain event
-indexer and reconciliation, wallet-signature session login, Docker and CI/CD.
+Planned: ERC-20 balance, faucet and limited approval screens, pre-order balance/allowance/reservation checks, server relayer settlement submission (with minimum trade amount) and on-chain receipt/event verification, multi-ERC-20 token registry + pair selector + `cvDCT/cvUSDC`, safe signing confirmation screen.
 
 ## Known security limitations
 A browser wallet is not equivalent to a hardware wallet. Risks include malicious browser extensions,

@@ -1,19 +1,48 @@
 import { ethers } from 'ethers';
+import {
+  getSettlementContractAddress,
+  SEPOLIA_CHAIN_ID,
+} from '../contracts/settlement';
+import {
+  computeQuoteAmountRaw,
+  getMarketConfig,
+  parseOrderAmountRaw,
+  parseOrderPriceRaw,
+} from '../contracts/tokens';
+import type { TradingPair } from '../contracts/tokens';
 
-export const CRYPTOVAULT_EIP712_DOMAIN = {
-  name: 'CryptoVault',
-  version: '1',
-  chainId: 11155111, // Sepolia testnet
-} as const;
+export interface CryptoVaultEip712Domain {
+  name: 'CryptoVault';
+  version: '1';
+  chainId: number;
+  verifyingContract: string;
+}
 
+export function buildEip712Domain(
+  verifyingContract: string = getSettlementContractAddress(),
+  chainId: number = SEPOLIA_CHAIN_ID
+): CryptoVaultEip712Domain {
+  return {
+    name: 'CryptoVault',
+    version: '1',
+    chainId,
+    verifyingContract: ethers.getAddress(verifyingContract),
+  };
+}
+
+/**
+ * Matches CryptoVaultSettlement.sol ORDER_TYPEHASH byte-for-byte:
+ * Order(address maker,address baseToken,address quoteToken,bool isBuy,uint256 amount,uint256 price,uint256 nonce,uint256 expiry)
+ */
 export const ORDER_EIP712_TYPES = {
-  LimitOrder: [
-    { name: 'walletAddress', type: 'address' },
-    { name: 'pair', type: 'string' },
-    { name: 'side', type: 'string' },
-    { name: 'price', type: 'string' },
-    { name: 'amount', type: 'string' },
-    { name: 'nonce', type: 'string' },
+  Order: [
+    { name: 'maker', type: 'address' },
+    { name: 'baseToken', type: 'address' },
+    { name: 'quoteToken', type: 'address' },
+    { name: 'isBuy', type: 'bool' },
+    { name: 'amount', type: 'uint256' },
+    { name: 'price', type: 'uint256' },
+    { name: 'nonce', type: 'uint256' },
     { name: 'expiry', type: 'uint256' },
   ],
 };
@@ -21,46 +50,52 @@ export const ORDER_EIP712_TYPES = {
 export const CANCEL_ORDER_EIP712_TYPES = {
   CancelOrder: [
     { name: 'orderId', type: 'string' },
-    { name: 'walletAddress', type: 'address' },
-    { name: 'nonce', type: 'string' },
+    { name: 'maker', type: 'address' },
+    { name: 'nonce', type: 'uint256' },
   ],
 };
 
 const DEFAULT_ORDER_TTL_SECONDS = 86400; // 24 hours
 
 export interface SignedLimitOrderPayload {
-  walletAddress: string;
-  pair: 'ETH/USDC';
-  side: 'BUY' | 'SELL';
-  price: string;
+  maker: string;
+  baseToken: string;
+  quoteToken: string;
+  isBuy: boolean;
   amount: string;
+  price: string;
   nonce: string;
   expiry: number;
+  verifyingContract: string;
   signature: string;
 }
 
 export interface SignedCancelOrderPayload {
-  walletAddress: string;
+  maker: string;
   nonce: string;
+  verifyingContract: string;
   signature: string;
 }
 
-function generateNonce(): string {
-  return ethers.hexlify(ethers.randomBytes(16));
+function generateUint256Nonce(): bigint {
+  const value = BigInt(ethers.hexlify(ethers.randomBytes(16)));
+  return value === 0n ? 1n : value;
 }
 
 /**
- * Signs an off-chain ETH/USDC limit order locally in browser memory using EIP-712.
+ * Signs an off-chain limit order locally in browser memory using the exact
+ * CryptoVaultSettlement.sol EIP-712 Order struct and domain (with verifyingContract).
  * Never logs or returns the private key.
  */
 export async function signLimitOrder(
   privateKey: string,
   params: {
     walletAddress: string;
-    pair: 'ETH/USDC';
+    pair: TradingPair;
     side: 'BUY' | 'SELL';
     price: string;
     amount: string;
+    verifyingContract?: string;
   }
 ): Promise<SignedLimitOrderPayload> {
   const wallet = new ethers.Wallet(privateKey);
@@ -68,59 +103,85 @@ export async function signLimitOrder(
     throw new Error('Active signing key does not match the wallet address.');
   }
 
-  const nonce = generateNonce();
-  const expiry = Math.floor(Date.now() / 1000) + DEFAULT_ORDER_TTL_SECONDS;
-  const typedValue = {
-    walletAddress: params.walletAddress.toLowerCase(),
-    pair: params.pair,
-    side: params.side,
-    price: params.price.trim(),
-    amount: params.amount.trim(),
-    nonce,
-    expiry,
-  };
-
-  const signature = await wallet.signTypedData(
-    CRYPTOVAULT_EIP712_DOMAIN,
-    ORDER_EIP712_TYPES,
-    typedValue
+  const market = getMarketConfig(params.pair);
+  const verifyingContract = ethers.getAddress(
+    params.verifyingContract ?? getSettlementContractAddress()
   );
 
+  const amountRaw = parseOrderAmountRaw(params.amount, market);
+  const priceRaw = parseOrderPriceRaw(params.price, market);
+  if (computeQuoteAmountRaw(amountRaw, priceRaw) <= 0n) {
+    throw new Error(
+      `Order total is too small to settle on-chain in ${market.quoteToken.symbol} units.`
+    );
+  }
+
+  const nonceBig = generateUint256Nonce();
+  const expiry = Math.floor(Date.now() / 1000) + DEFAULT_ORDER_TTL_SECONDS;
+  const isBuy = params.side === 'BUY';
+  const makerAddress = ethers.getAddress(wallet.address);
+  const baseTokenAddress = ethers.getAddress(market.baseToken.address);
+  const quoteTokenAddress = ethers.getAddress(market.quoteToken.address);
+
+  const domain = buildEip712Domain(verifyingContract);
+  const signature = await wallet.signTypedData(domain, ORDER_EIP712_TYPES, {
+    maker: makerAddress,
+    baseToken: baseTokenAddress,
+    quoteToken: quoteTokenAddress,
+    isBuy,
+    amount: amountRaw,
+    price: priceRaw,
+    nonce: nonceBig,
+    expiry: BigInt(expiry),
+  });
+
   return {
-    ...typedValue,
+    maker: makerAddress.toLowerCase(),
+    baseToken: baseTokenAddress.toLowerCase(),
+    quoteToken: quoteTokenAddress.toLowerCase(),
+    isBuy,
+    amount: amountRaw.toString(10),
+    price: priceRaw.toString(10),
+    nonce: nonceBig.toString(10),
+    expiry,
+    verifyingContract: verifyingContract.toLowerCase(),
     signature,
   };
 }
 
 /**
- * Signs an off-chain order cancellation message locally in browser memory using EIP-712.
+ * Signs an off-chain order cancellation message locally in browser memory using the
+ * same CryptoVault EIP-712 domain (bound to chainId and verifyingContract).
  * Never logs or returns the private key.
  */
 export async function signCancelOrder(
   privateKey: string,
   orderId: string,
-  walletAddress: string
+  walletAddress: string,
+  verifyingContractInput?: string
 ): Promise<SignedCancelOrderPayload> {
   const wallet = new ethers.Wallet(privateKey);
   if (wallet.address.toLowerCase() !== walletAddress.toLowerCase()) {
     throw new Error('Active signing key does not match the wallet address.');
   }
 
-  const nonce = generateNonce();
-  const normalizedAddress = walletAddress.toLowerCase();
-  const signature = await wallet.signTypedData(
-    CRYPTOVAULT_EIP712_DOMAIN,
-    CANCEL_ORDER_EIP712_TYPES,
-    {
-      orderId,
-      walletAddress: normalizedAddress,
-      nonce,
-    }
+  const verifyingContract = ethers.getAddress(
+    verifyingContractInput ?? getSettlementContractAddress()
   );
+  const makerAddress = ethers.getAddress(wallet.address);
+  const nonceBig = generateUint256Nonce();
+  const domain = buildEip712Domain(verifyingContract);
+
+  const signature = await wallet.signTypedData(domain, CANCEL_ORDER_EIP712_TYPES, {
+    orderId,
+    maker: makerAddress,
+    nonce: nonceBig,
+  });
 
   return {
-    walletAddress: normalizedAddress,
-    nonce,
+    maker: makerAddress.toLowerCase(),
+    nonce: nonceBig.toString(10),
+    verifyingContract: verifyingContract.toLowerCase(),
     signature,
   };
 }

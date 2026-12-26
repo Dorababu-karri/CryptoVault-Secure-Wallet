@@ -47,7 +47,7 @@ export function PortfolioView({
     }
 
     let cancelled = false;
-    fetchOrderBook('ETH/USDC')
+    fetchOrderBook('cvWETH/cvUSDC')
       .then((snapshot) => {
         if (!cancelled) {
           setBook(snapshot);
@@ -211,7 +211,7 @@ export function PortfolioView({
                     {order.side}
                   </span>
                   <span>
-                    {order.remainingAmount}/{order.amount} ETH @ {order.price}
+                    {order.remainingAmount}/{order.amount} cvWETH @ {order.price} cvUSDC
                   </span>
                 </div>
                 {order.signed && (
@@ -241,7 +241,7 @@ export function PortfolioView({
               >
                 <div>
                   <span className="font-semibold text-cv-text-primary">
-                    {match.amount} ETH @ {match.price}
+                    {match.amount} cvWETH @ {match.price} cvUSDC
                   </span>
                   {match.settlementTxHash && (
                     <span className="block text-[10px] text-cv-text-muted mt-0.5">

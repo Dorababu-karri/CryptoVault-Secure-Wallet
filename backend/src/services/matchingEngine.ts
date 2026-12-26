@@ -4,15 +4,17 @@ export type OrderStatus = 'OPEN' | 'PARTIAL' | 'FILLED' | 'CANCELLED';
 export const DECIMAL_SCALE = 8;
 const SCALE_FACTOR = 100_000_000n;
 const POSITIVE_DECIMAL_REGEX = /^\d+(?:\.\d{1,8})?$/;
+const UINT256_REGEX = /^\d+$/;
+const MAX_UINT256 = (1n << 256n) - 1n;
 
 export interface BookOrderCandidate {
   id: string;
   makerAddress: string;
   pair: string;
   side: OrderSide;
-  price: string;
-  amount: string;
-  remainingAmount: string;
+  priceRaw: string;
+  amountRaw: string;
+  remainingAmountRaw: string;
   status: OrderStatus;
   createdAt: string;
 }
@@ -22,13 +24,13 @@ export interface IncomingLimitOrder {
   makerAddress: string;
   pair: string;
   side: OrderSide;
-  price: string;
-  amount: string;
+  priceRaw: string;
+  amountRaw: string;
 }
 
 export interface CounterOrderUpdate {
   id: string;
-  remainingAmount: string;
+  remainingAmountRaw: string;
   status: 'PARTIAL' | 'FILLED';
 }
 
@@ -36,17 +38,41 @@ export interface OrderMatchExecution {
   buyOrderId: string;
   sellOrderId: string;
   pair: string;
-  price: string;
-  amount: string;
+  priceRaw: string;
+  amountRaw: string;
   buyerAddress: string;
   sellerAddress: string;
 }
 
 export interface MatchResult {
-  incomingRemainingAmount: string;
+  incomingRemainingAmountRaw: string;
   incomingStatus: 'OPEN' | 'PARTIAL' | 'FILLED';
   counterUpdates: CounterOrderUpdate[];
   matches: OrderMatchExecution[];
+}
+
+/**
+ * Parses a positive uint256 decimal integer string (`1` .. `2^256 - 1`).
+ */
+export function parsePositiveUint256(raw: string): bigint | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!UINT256_REGEX.test(trimmed)) return null;
+  const value = BigInt(trimmed);
+  if (value <= 0n || value > MAX_UINT256) return null;
+  return value;
+}
+
+/**
+ * Parses a non-negative uint256 decimal integer string (`0` .. `2^256 - 1`).
+ */
+export function parseUint256(raw: string): bigint | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!UINT256_REGEX.test(trimmed)) return null;
+  const value = BigInt(trimmed);
+  if (value < 0n || value > MAX_UINT256) return null;
+  return value;
 }
 
 /**
@@ -77,9 +103,10 @@ export function formatScaledDecimal(units: bigint): string {
 }
 
 /**
- * Deterministic price-time priority (FIFO) limit-order matching engine.
- * - BUY orders match resting SELL orders with sellPrice <= buyPrice (lowest price first, then oldest).
- * - SELL orders match resting BUY orders with buyPrice >= sellPrice (highest price first, then oldest).
+ * Deterministic price-time priority (FIFO) limit-order matching engine operating on
+ * exact on-chain uint256 raw units (supports 6, 8, 18, or any ERC-20 token decimals).
+ * - BUY orders match resting SELL orders with sellPriceRaw <= buyPriceRaw (lowest price first, then oldest).
+ * - SELL orders match resting BUY orders with buyPriceRaw >= sellPriceRaw (highest price first, then oldest).
  * - Skips self-trades (`makerAddress === counter.makerAddress`).
  * - Execution price is always the SELLER's limit price (same rule as CryptoVaultSettlement.sol).
  */
@@ -87,10 +114,10 @@ export function matchOrderAgainstBook(
   incoming: IncomingLimitOrder,
   restingOrders: BookOrderCandidate[]
 ): MatchResult {
-  const incomingPrice = parsePositiveDecimal(incoming.price);
-  const incomingTotal = parsePositiveDecimal(incoming.amount);
+  const incomingPrice = parsePositiveUint256(incoming.priceRaw);
+  const incomingTotal = parsePositiveUint256(incoming.amountRaw);
   if (incomingPrice === null || incomingTotal === null) {
-    throw new Error('Invalid order price or amount.');
+    throw new Error('Invalid order priceRaw or amountRaw.');
   }
 
   const eligibleCounters = restingOrders
@@ -100,8 +127,8 @@ export function matchOrderAgainstBook(
       if (candidate.makerAddress.toLowerCase() === incoming.makerAddress.toLowerCase()) return false;
       if (candidate.status !== 'OPEN' && candidate.status !== 'PARTIAL') return false;
 
-      const candidatePrice = parsePositiveDecimal(candidate.price);
-      const candidateRemaining = parsePositiveDecimal(candidate.remainingAmount);
+      const candidatePrice = parsePositiveUint256(candidate.priceRaw);
+      const candidateRemaining = parsePositiveUint256(candidate.remainingAmountRaw);
       if (candidatePrice === null || candidateRemaining === null) return false;
 
       return incoming.side === 'BUY'
@@ -109,8 +136,8 @@ export function matchOrderAgainstBook(
         : candidatePrice >= incomingPrice;
     })
     .sort((a, b) => {
-      const priceA = parsePositiveDecimal(a.price)!;
-      const priceB = parsePositiveDecimal(b.price)!;
+      const priceA = parsePositiveUint256(a.priceRaw)!;
+      const priceB = parsePositiveUint256(b.priceRaw)!;
       if (priceA !== priceB) {
         return incoming.side === 'BUY'
           ? priceA < priceB
@@ -130,7 +157,7 @@ export function matchOrderAgainstBook(
   for (const counter of eligibleCounters) {
     if (remainingIncoming === 0n) break;
 
-    const counterRemaining = parsePositiveDecimal(counter.remainingAmount)!;
+    const counterRemaining = parsePositiveUint256(counter.remainingAmountRaw)!;
     const fillAmount = remainingIncoming < counterRemaining ? remainingIncoming : counterRemaining;
     if (fillAmount <= 0n) continue;
 
@@ -139,18 +166,18 @@ export function matchOrderAgainstBook(
 
     counterUpdates.push({
       id: counter.id,
-      remainingAmount: formatScaledDecimal(nextCounterRemaining),
+      remainingAmountRaw: nextCounterRemaining.toString(10),
       status: nextCounterRemaining === 0n ? 'FILLED' : 'PARTIAL',
     });
 
     const isIncomingBuyer = incoming.side === 'BUY';
-    const sellerPrice = isIncomingBuyer ? parsePositiveDecimal(counter.price)! : incomingPrice;
+    const sellerPrice = isIncomingBuyer ? parsePositiveUint256(counter.priceRaw)! : incomingPrice;
     matches.push({
       buyOrderId: isIncomingBuyer ? incoming.id : counter.id,
       sellOrderId: isIncomingBuyer ? counter.id : incoming.id,
       pair: incoming.pair,
-      price: formatScaledDecimal(sellerPrice),
-      amount: formatScaledDecimal(fillAmount),
+      priceRaw: sellerPrice.toString(10),
+      amountRaw: fillAmount.toString(10),
       buyerAddress: isIncomingBuyer
         ? incoming.makerAddress.toLowerCase()
         : counter.makerAddress.toLowerCase(),
@@ -168,7 +195,7 @@ export function matchOrderAgainstBook(
   }
 
   return {
-    incomingRemainingAmount: formatScaledDecimal(remainingIncoming),
+    incomingRemainingAmountRaw: remainingIncoming.toString(10),
     incomingStatus,
     counterUpdates,
     matches,

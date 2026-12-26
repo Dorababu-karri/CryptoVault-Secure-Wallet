@@ -1,4 +1,10 @@
+import { ethers } from 'ethers';
+
 export type SettlementStatus = 'PENDING' | 'SUBMITTED' | 'SETTLED' | 'FAILED';
+
+export const SEPOLIA_CHAIN_ID = 11155111;
+export const DEFAULT_SETTLEMENT_CONTRACT_ADDRESS =
+  '0xa9270105EC4604CDEdcac465aa98f1373495F990';
 
 export const CRYPTOVAULT_SETTLEMENT_ABI = [
   'function DOMAIN_SEPARATOR() view returns (bytes32)',
@@ -14,17 +20,19 @@ export const CRYPTOVAULT_SETTLEMENT_ABI = [
 const ETHEREUM_ADDRESS_REGEX = /^0x[0-9a-fA-F]{40}$/;
 
 /**
- * Reads the deployed CryptoVaultSettlement contract address from
- * `VITE_SETTLEMENT_CONTRACT_ADDRESS` at runtime. Returns `null` when unset.
+ * Returns the deployed CryptoVaultSettlement contract address on Ethereum Sepolia,
+ * allowing an optional `VITE_SETTLEMENT_CONTRACT_ADDRESS` override.
  */
-export function getSettlementContractAddress(): string | null {
+export function getSettlementContractAddress(): string {
   const configured = import.meta.env?.VITE_SETTLEMENT_CONTRACT_ADDRESS;
-  if (typeof configured !== 'string') {
-    return null;
+  if (typeof configured === 'string') {
+    const trimmed = configured.trim();
+    if (ETHEREUM_ADDRESS_REGEX.test(trimmed)) {
+      return ethers.getAddress(trimmed);
+    }
   }
 
-  const trimmed = configured.trim();
-  return ETHEREUM_ADDRESS_REGEX.test(trimmed) ? trimmed : null;
+  return ethers.getAddress(DEFAULT_SETTLEMENT_CONTRACT_ADDRESS);
 }
 
 export function formatSettlementStatus(status: SettlementStatus): string {

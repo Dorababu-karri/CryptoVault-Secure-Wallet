@@ -1,9 +1,21 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import {
-  formatScaledDecimal,
+  computeQuoteAmountRaw,
+  formatRawAmount,
+  formatRawPrice,
+  getMarketByPair,
+  getMarketByTokens,
+  getSettlementContractAddress,
+  getSupportedMarkets,
+  SEPOLIA_CHAIN_ID,
+  stripTrailingZeros,
+} from '../config/markets';
+import type { MarketPairDefinition, TradingPair } from '../config/markets';
+import {
   matchOrderAgainstBook,
-  parsePositiveDecimal,
+  parsePositiveUint256,
+  parseUint256,
 } from '../services/matchingEngine';
 import type {
   BookOrderCandidate,
@@ -15,13 +27,10 @@ import {
   verifyOrderSignature,
 } from '../services/eip712';
 
-export const SUPPORTED_PAIRS = ['ETH/USDC'] as const;
-export type TradingPair = (typeof SUPPORTED_PAIRS)[number];
-
 const ETHEREUM_ADDRESS_REGEX = /^0x[0-9a-fA-F]{40}$/;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SIGNATURE_REGEX = /^0x[0-9a-fA-F]{130}$/;
-const NONCE_REGEX = /^[0-9a-zA-Z_-]{1,128}$/;
+const TX_HASH_REGEX = /^0x[0-9a-fA-F]{64}$/;
 
 export interface OrderDbRow {
   id: string;
@@ -31,6 +40,12 @@ export interface OrderDbRow {
   price: string;
   amount: string;
   remaining_amount: string;
+  price_raw: string;
+  amount_raw: string;
+  remaining_amount_raw: string;
+  base_token: string;
+  quote_token: string;
+  verifying_contract: string;
   status: OrderStatus;
   signature?: string | null;
   order_nonce?: string | null;
@@ -47,6 +62,8 @@ export interface OrderMatchDbRow {
   pair: string;
   price: string;
   amount: string;
+  price_raw?: string | null;
+  amount_raw?: string | null;
   buyer_address: string;
   seller_address: string;
   settlement_status?: SettlementStatus | null;
@@ -68,11 +85,21 @@ export interface OrderDbClient {
 export interface PublicOrderRecord {
   id: string;
   walletAddress: string;
+  maker: string;
   pair: TradingPair;
   side: OrderSide;
+  isBuy: boolean;
+  baseToken: string;
+  quoteToken: string;
+  verifyingContract: string;
   price: string;
   amount: string;
   remainingAmount: string;
+  priceRaw: string;
+  amountRaw: string;
+  remainingAmountRaw: string;
+  nonce: string;
+  expiry: number;
   status: OrderStatus;
   signed: boolean;
   createdAt: string;
@@ -85,6 +112,8 @@ export interface PublicOrderMatchRecord {
   pair: TradingPair;
   price: string;
   amount: string;
+  priceRaw: string;
+  amountRaw: string;
   buyerAddress: string;
   sellerAddress: string;
   settlementStatus: SettlementStatus;
@@ -101,41 +130,58 @@ function toIsoString(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : String(value);
 }
 
-function trimNumericString(value: unknown): string {
-  const raw = String(value);
-  const parsed = parsePositiveDecimal(raw);
-  if (parsed !== null) {
-    return formatScaledDecimal(parsed);
-  }
-  if (/^0(?:\.0+)?$/.test(raw.trim())) {
-    return '0';
-  }
-  return raw;
-}
+function mapOrderRow(row: OrderDbRow, market: MarketPairDefinition): PublicOrderRecord {
+  const makerLower = String(row.maker_address).toLowerCase();
+  const priceRaw = String(row.price_raw ?? '0');
+  const amountRaw = String(row.amount_raw ?? '0');
+  const remainingAmountRaw = String(row.remaining_amount_raw ?? '0');
 
-function mapOrderRow(row: OrderDbRow): PublicOrderRecord {
   return {
     id: String(row.id),
-    walletAddress: String(row.maker_address).toLowerCase(),
-    pair: (row.pair as TradingPair) ?? 'ETH/USDC',
+    walletAddress: makerLower,
+    maker: makerLower,
+    pair: market.pair,
     side: row.side,
-    price: trimNumericString(row.price),
-    amount: trimNumericString(row.amount),
-    remainingAmount: trimNumericString(row.remaining_amount),
+    isBuy: row.side === 'BUY',
+    baseToken: String(row.base_token ?? market.baseToken.address).toLowerCase(),
+    quoteToken: String(row.quote_token ?? market.quoteToken.address).toLowerCase(),
+    verifyingContract: String(
+      row.verifying_contract ?? getSettlementContractAddress()
+    ).toLowerCase(),
+    price: row.price_raw ? formatRawPrice(priceRaw, market) : stripTrailingZeros(String(row.price)),
+    amount: row.amount_raw
+      ? formatRawAmount(amountRaw, market)
+      : stripTrailingZeros(String(row.amount)),
+    remainingAmount:
+      row.remaining_amount_raw !== undefined && row.remaining_amount_raw !== null
+        ? formatRawAmount(remainingAmountRaw, market)
+        : stripTrailingZeros(String(row.remaining_amount)),
+    priceRaw,
+    amountRaw,
+    remainingAmountRaw,
+    nonce: String(row.order_nonce ?? '0'),
+    expiry: Number(row.order_expiry ?? 0),
     status: row.status,
     signed: typeof row.signature === 'string' && row.signature.length > 0,
     createdAt: toIsoString(row.created_at),
   };
 }
 
-function mapMatchRow(row: OrderMatchDbRow): PublicOrderMatchRecord {
+function mapMatchRow(row: OrderMatchDbRow, market: MarketPairDefinition): PublicOrderMatchRecord {
+  const priceRaw = String(row.price_raw ?? '0');
+  const amountRaw = String(row.amount_raw ?? '0');
+
   return {
     id: String(row.id),
     buyOrderId: String(row.buy_order_id),
     sellOrderId: String(row.sell_order_id),
-    pair: (row.pair as TradingPair) ?? 'ETH/USDC',
-    price: trimNumericString(row.price),
-    amount: trimNumericString(row.amount),
+    pair: market.pair,
+    price: row.price_raw ? formatRawPrice(priceRaw, market) : stripTrailingZeros(String(row.price)),
+    amount: row.amount_raw
+      ? formatRawAmount(amountRaw, market)
+      : stripTrailingZeros(String(row.amount)),
+    priceRaw,
+    amountRaw,
     buyerAddress: String(row.buyer_address).toLowerCase(),
     sellerAddress: String(row.seller_address).toLowerCase(),
     settlementStatus: row.settlement_status ?? 'PENDING',
@@ -144,8 +190,6 @@ function mapMatchRow(row: OrderMatchDbRow): PublicOrderMatchRecord {
     createdAt: toIsoString(row.created_at),
   };
 }
-
-const TX_HASH_REGEX = /^0x[0-9a-fA-F]{64}$/;
 
 export function parseSettlementUpdatePayload(body: unknown):
   | { ok: true; settlementStatus: Exclude<SettlementStatus, 'PENDING'>; settlementTxHash: string | null }
@@ -200,40 +244,48 @@ function mapRowToCandidate(row: OrderDbRow): BookOrderCandidate {
     makerAddress: String(row.maker_address).toLowerCase(),
     pair: String(row.pair),
     side: row.side,
-    price: trimNumericString(row.price),
-    amount: trimNumericString(row.amount),
-    remainingAmount: trimNumericString(row.remaining_amount),
+    priceRaw: String(row.price_raw),
+    amountRaw: String(row.amount_raw),
+    remainingAmountRaw: String(row.remaining_amount_raw),
     status: row.status,
     createdAt: toIsoString(row.created_at),
   };
 }
 
-export function parseCreateOrderPayload(body: unknown):
-  | {
-      ok: true;
-      walletAddress: string;
-      pair: TradingPair;
-      side: OrderSide;
-      price: string;
-      amount: string;
-      nonce: string;
-      expiry: number;
-      signature: string;
-    }
-  | { ok: false; error: string } {
+export interface ParsedCreateOrderPayload {
+  maker: string;
+  baseToken: string;
+  quoteToken: string;
+  isBuy: boolean;
+  side: OrderSide;
+  amountRaw: string;
+  priceRaw: string;
+  nonce: string;
+  expiry: number;
+  verifyingContract: string;
+  signature: string;
+  market: MarketPairDefinition;
+}
+
+export function parseCreateOrderPayload(
+  body: unknown,
+  expectedVerifyingContract: string = getSettlementContractAddress()
+): { ok: true; data: ParsedCreateOrderPayload } | { ok: false; error: string } {
   if (!isPlainObject(body)) {
     return { ok: false, error: 'Request body must be a JSON object.' };
   }
 
   const allowedKeys = [
     'amount',
+    'baseToken',
     'expiry',
+    'isBuy',
+    'maker',
     'nonce',
-    'pair',
     'price',
-    'side',
+    'quoteToken',
     'signature',
-    'walletAddress',
+    'verifyingContract',
   ];
   const keys = Object.keys(body).sort();
   if (
@@ -243,49 +295,91 @@ export function parseCreateOrderPayload(body: unknown):
     return {
       ok: false,
       error:
-        'Request body must contain only walletAddress, pair, side, price, amount, nonce, expiry, and signature.',
+        'Request body must contain strictly maker, baseToken, quoteToken, isBuy, amount, price, nonce, expiry, verifyingContract, and signature.',
     };
   }
 
-  const { walletAddress, pair, side, price, amount, nonce, expiry, signature } = body;
+  const {
+    maker,
+    baseToken,
+    quoteToken,
+    isBuy,
+    amount,
+    price,
+    nonce,
+    expiry,
+    verifyingContract,
+    signature,
+  } = body;
 
-  if (typeof walletAddress !== 'string' || !ETHEREUM_ADDRESS_REGEX.test(walletAddress)) {
+  if (typeof maker !== 'string' || !ETHEREUM_ADDRESS_REGEX.test(maker)) {
     return {
       ok: false,
-      error: 'walletAddress must be a valid Ethereum address (0x followed by 40 hexadecimal characters).',
+      error: 'maker must be a valid Ethereum address (0x followed by 40 hexadecimal characters).',
     };
   }
 
-  if (pair !== 'ETH/USDC') {
-    return { ok: false, error: 'Unsupported trading pair. Supported pair: ETH/USDC.' };
+  if (typeof baseToken !== 'string' || !ETHEREUM_ADDRESS_REGEX.test(baseToken)) {
+    return { ok: false, error: 'baseToken must be a valid Ethereum contract address.' };
   }
 
-  if (side !== 'BUY' && side !== 'SELL') {
-    return { ok: false, error: 'side must be BUY or SELL.' };
+  if (typeof quoteToken !== 'string' || !ETHEREUM_ADDRESS_REGEX.test(quoteToken)) {
+    return { ok: false, error: 'quoteToken must be a valid Ethereum contract address.' };
   }
 
-  const parsedPrice = typeof price === 'string' ? parsePositiveDecimal(price) : null;
-  if (parsedPrice === null) {
+  if (
+    typeof verifyingContract !== 'string' ||
+    !ETHEREUM_ADDRESS_REGEX.test(verifyingContract) ||
+    verifyingContract.toLowerCase() !== expectedVerifyingContract.toLowerCase()
+  ) {
     return {
       ok: false,
-      error: 'price must be a positive decimal string with up to 8 decimal places.',
+      error: `verifyingContract does not match configured settlement contract (${expectedVerifyingContract}).`,
     };
   }
 
-  const parsedAmount = typeof amount === 'string' ? parsePositiveDecimal(amount) : null;
+  const market = getMarketByTokens(baseToken, quoteToken);
+  if (!market) {
+    return {
+      ok: false,
+      error: 'Unsupported token pair. Supported market: cvWETH/cvUSDC.',
+    };
+  }
+
+  if (typeof isBuy !== 'boolean') {
+    return { ok: false, error: 'isBuy must be a boolean.' };
+  }
+
+  const parsedAmount = typeof amount === 'string' ? parsePositiveUint256(amount) : null;
   if (parsedAmount === null) {
     return {
       ok: false,
-      error: 'amount must be a positive decimal string with up to 8 decimal places.',
+      error: 'amount must be a positive uint256 decimal integer string in base token smallest units.',
     };
   }
 
-  if (typeof nonce !== 'string' || !NONCE_REGEX.test(nonce)) {
-    return { ok: false, error: 'nonce must be a non-empty alphanumeric/hex string.' };
+  const parsedPrice = typeof price === 'string' ? parsePositiveUint256(price) : null;
+  if (parsedPrice === null) {
+    return {
+      ok: false,
+      error: 'price must be a positive uint256 decimal integer string.',
+    };
   }
 
-  if (typeof expiry !== 'number' || !Number.isSafeInteger(expiry)) {
-    return { ok: false, error: 'expiry must be an integer Unix timestamp in seconds.' };
+  if (computeQuoteAmountRaw(parsedAmount, parsedPrice) <= 0n) {
+    return {
+      ok: false,
+      error: 'Order value rounds to zero quote token units on-chain (ZERO_QUOTE_AMOUNT). Increase amount or price.',
+    };
+  }
+
+  const parsedNonce = typeof nonce === 'string' ? parseUint256(nonce) : null;
+  if (parsedNonce === null) {
+    return { ok: false, error: 'nonce must be a valid uint256 decimal integer string.' };
+  }
+
+  if (typeof expiry !== 'number' || !Number.isSafeInteger(expiry) || expiry <= 0) {
+    return { ok: false, error: 'expiry must be a positive integer Unix timestamp in seconds.' };
   }
 
   if (expiry <= Math.floor(Date.now() / 1000)) {
@@ -298,25 +392,34 @@ export function parseCreateOrderPayload(body: unknown):
 
   return {
     ok: true,
-    walletAddress: walletAddress.toLowerCase(),
-    pair,
-    side,
-    price: formatScaledDecimal(parsedPrice),
-    amount: formatScaledDecimal(parsedAmount),
-    nonce,
-    expiry,
-    signature,
+    data: {
+      maker: maker.toLowerCase(),
+      baseToken: market.baseToken.address.toLowerCase(),
+      quoteToken: market.quoteToken.address.toLowerCase(),
+      isBuy,
+      side: isBuy ? 'BUY' : 'SELL',
+      amountRaw: parsedAmount.toString(10),
+      priceRaw: parsedPrice.toString(10),
+      nonce: parsedNonce.toString(10),
+      expiry,
+      verifyingContract: expectedVerifyingContract.toLowerCase(),
+      signature,
+      market,
+    },
   };
 }
 
-export function parseCancelOrderPayload(body: unknown):
-  | { ok: true; walletAddress: string; nonce: string; signature: string }
+export function parseCancelOrderPayload(
+  body: unknown,
+  expectedVerifyingContract: string = getSettlementContractAddress()
+):
+  | { ok: true; maker: string; nonce: string; verifyingContract: string; signature: string }
   | { ok: false; error: string } {
   if (!isPlainObject(body)) {
     return { ok: false, error: 'Request body must be a JSON object.' };
   }
 
-  const allowedKeys = ['nonce', 'signature', 'walletAddress'];
+  const allowedKeys = ['maker', 'nonce', 'signature', 'verifyingContract'];
   const keys = Object.keys(body).sort();
   if (
     keys.length !== allowedKeys.length ||
@@ -324,19 +427,31 @@ export function parseCancelOrderPayload(body: unknown):
   ) {
     return {
       ok: false,
-      error: 'Request body must contain only walletAddress, nonce, and signature.',
+      error: 'Request body must contain strictly maker, nonce, verifyingContract, and signature.',
     };
   }
 
-  if (typeof body.walletAddress !== 'string' || !ETHEREUM_ADDRESS_REGEX.test(body.walletAddress)) {
+  if (typeof body.maker !== 'string' || !ETHEREUM_ADDRESS_REGEX.test(body.maker)) {
     return {
       ok: false,
-      error: 'walletAddress must be a valid Ethereum address (0x followed by 40 hexadecimal characters).',
+      error: 'maker must be a valid Ethereum address (0x followed by 40 hexadecimal characters).',
     };
   }
 
-  if (typeof body.nonce !== 'string' || !NONCE_REGEX.test(body.nonce)) {
-    return { ok: false, error: 'nonce must be a non-empty alphanumeric/hex string.' };
+  const parsedNonce = typeof body.nonce === 'string' ? parseUint256(body.nonce) : null;
+  if (parsedNonce === null) {
+    return { ok: false, error: 'nonce must be a valid uint256 decimal integer string.' };
+  }
+
+  if (
+    typeof body.verifyingContract !== 'string' ||
+    !ETHEREUM_ADDRESS_REGEX.test(body.verifyingContract) ||
+    body.verifyingContract.toLowerCase() !== expectedVerifyingContract.toLowerCase()
+  ) {
+    return {
+      ok: false,
+      error: `verifyingContract does not match configured settlement contract (${expectedVerifyingContract}).`,
+    };
   }
 
   if (typeof body.signature !== 'string' || !SIGNATURE_REGEX.test(body.signature)) {
@@ -345,19 +460,16 @@ export function parseCancelOrderPayload(body: unknown):
 
   return {
     ok: true,
-    walletAddress: body.walletAddress.toLowerCase(),
-    nonce: body.nonce,
+    maker: body.maker.toLowerCase(),
+    nonce: parsedNonce.toString(10),
+    verifyingContract: expectedVerifyingContract.toLowerCase(),
     signature: body.signature,
   };
 }
 
 /**
- * Creates the `/api/orders` router for EIP-712 signed off-chain limit order book & matching.
- *
- * Security notice:
- * Every order placement and cancellation verifies an EIP-712 typed-data signature
- * against the claimed `walletAddress` before touching PostgreSQL, preventing address
- * spoofing. Private keys, mnemonics, and passwords are never accepted, logged, or stored.
+ * Creates the `/api/orders` router using the single CryptoVaultSettlement.sol EIP-712
+ * Order format across frontend, backend, and Sepolia smart contract.
  */
 export function createOrdersRouter(
   dbQuery: GenericDbQueryFn,
@@ -365,47 +477,78 @@ export function createOrdersRouter(
 ): Router {
   const router = Router();
 
+  router.get('/markets', (_req: Request, res: Response) => {
+    res.json({
+      chainId: SEPOLIA_CHAIN_ID,
+      settlementContract: getSettlementContractAddress(),
+      markets: getSupportedMarkets(),
+    });
+  });
+
   router.get('/', async (req: Request, res: Response) => {
-    const requestedPair = typeof req.query.pair === 'string' ? req.query.pair : 'ETH/USDC';
-    if (requestedPair !== 'ETH/USDC') {
-      res.status(400).json({ error: 'Unsupported trading pair. Supported pair: ETH/USDC.' });
+    const requestedPair =
+      typeof req.query.pair === 'string' && req.query.pair.trim() !== ''
+        ? req.query.pair.trim()
+        : 'cvWETH/cvUSDC';
+    const market = getMarketByPair(requestedPair);
+    if (!market) {
+      res.status(400).json({ error: 'Unsupported trading pair. Supported pair: cvWETH/cvUSDC.' });
       return;
     }
 
+    const nowUnix = Math.floor(Date.now() / 1000);
+
     try {
       const bidsRes = await dbQuery(
-        `SELECT id, maker_address, pair, side, price, amount, remaining_amount, status, signature, created_at
+        `SELECT id, maker_address, pair, side, price, amount, remaining_amount,
+                price_raw, amount_raw, remaining_amount_raw, base_token, quote_token,
+                verifying_contract, status, signature, order_nonce, order_expiry, created_at
          FROM orders
-         WHERE pair = $1 AND side = 'BUY' AND status IN ('OPEN', 'PARTIAL') AND remaining_amount > 0
-         ORDER BY price DESC, created_at ASC
+         WHERE pair = $1
+           AND side = 'BUY'
+           AND status IN ('OPEN', 'PARTIAL')
+           AND remaining_amount_raw > 0
+           AND (order_expiry IS NULL OR order_expiry > $2)
+         ORDER BY price_raw DESC, created_at ASC
          LIMIT 50`,
-        [requestedPair]
+        [market.pair, nowUnix]
       );
 
       const asksRes = await dbQuery(
-        `SELECT id, maker_address, pair, side, price, amount, remaining_amount, status, signature, created_at
+        `SELECT id, maker_address, pair, side, price, amount, remaining_amount,
+                price_raw, amount_raw, remaining_amount_raw, base_token, quote_token,
+                verifying_contract, status, signature, order_nonce, order_expiry, created_at
          FROM orders
-         WHERE pair = $1 AND side = 'SELL' AND status IN ('OPEN', 'PARTIAL') AND remaining_amount > 0
-         ORDER BY price ASC, created_at ASC
+         WHERE pair = $1
+           AND side = 'SELL'
+           AND status IN ('OPEN', 'PARTIAL')
+           AND remaining_amount_raw > 0
+           AND (order_expiry IS NULL OR order_expiry > $2)
+         ORDER BY price_raw ASC, created_at ASC
          LIMIT 50`,
-        [requestedPair]
+        [market.pair, nowUnix]
       );
 
       const matchesRes = await dbQuery(
-        `SELECT id, buy_order_id, sell_order_id, pair, price, amount, buyer_address, seller_address,
-                settlement_status, settlement_tx_hash, settled_at, created_at
+        `SELECT id, buy_order_id, sell_order_id, pair, price, amount, price_raw, amount_raw,
+                buyer_address, seller_address, settlement_status, settlement_tx_hash, settled_at, created_at
          FROM order_matches
          WHERE pair = $1
          ORDER BY created_at DESC
          LIMIT 20`,
-        [requestedPair]
+        [market.pair]
       );
 
       res.json({
-        pair: requestedPair,
-        bids: (bidsRes.rows as unknown as OrderDbRow[]).map(mapOrderRow),
-        asks: (asksRes.rows as unknown as OrderDbRow[]).map(mapOrderRow),
-        recentMatches: (matchesRes.rows as unknown as OrderMatchDbRow[]).map(mapMatchRow),
+        pair: market.pair,
+        verifyingContract: getSettlementContractAddress(),
+        baseToken: market.baseToken,
+        quoteToken: market.quoteToken,
+        bids: (bidsRes.rows as unknown as OrderDbRow[]).map((row) => mapOrderRow(row, market)),
+        asks: (asksRes.rows as unknown as OrderDbRow[]).map((row) => mapOrderRow(row, market)),
+        recentMatches: (matchesRes.rows as unknown as OrderMatchDbRow[]).map((row) =>
+          mapMatchRow(row, market)
+        ),
       });
     } catch {
       console.error('Database error while fetching off-chain order book.');
@@ -414,29 +557,32 @@ export function createOrdersRouter(
   });
 
   router.post('/', async (req: Request, res: Response) => {
-    const parsed = parseCreateOrderPayload(req.body);
+    const settlementContract = getSettlementContractAddress();
+    const parsed = parseCreateOrderPayload(req.body, settlementContract);
     if (!parsed.ok) {
       res.status(400).json({ error: parsed.error });
       return;
     }
 
-    // Verify EIP-712 signature using the exact signed decimal strings from req.body
-    const rawBody = req.body as Record<string, unknown>;
+    const orderData = parsed.data;
+
     const isValidSig = verifyOrderSignature(
       {
-        walletAddress: parsed.walletAddress,
-        pair: parsed.pair,
-        side: parsed.side,
-        price: String(rawBody.price).trim(),
-        amount: String(rawBody.amount).trim(),
-        nonce: parsed.nonce,
-        expiry: parsed.expiry,
+        maker: orderData.maker,
+        baseToken: orderData.baseToken,
+        quoteToken: orderData.quoteToken,
+        isBuy: orderData.isBuy,
+        amount: orderData.amountRaw,
+        price: orderData.priceRaw,
+        nonce: orderData.nonce,
+        expiry: orderData.expiry,
       },
-      parsed.signature
+      orderData.signature,
+      settlementContract
     );
 
     if (!isValidSig) {
-      res.status(401).json({ error: 'Invalid EIP-712 order signature.' });
+      res.status(401).json({ error: 'Invalid EIP-712 contract order signature.' });
       return;
     }
 
@@ -445,6 +591,10 @@ export function createOrdersRouter(
       return;
     }
 
+    const humanPrice = formatRawPrice(orderData.priceRaw, orderData.market);
+    const humanAmount = formatRawAmount(orderData.amountRaw, orderData.market);
+    const nowUnix = Math.floor(Date.now() / 1000);
+
     const client = await getClient();
     try {
       await client.query('BEGIN');
@@ -452,19 +602,27 @@ export function createOrdersRouter(
       const insertOrderRes = await client.query(
         `INSERT INTO orders (
            maker_address, pair, side, price, amount, remaining_amount, status,
-           signature, order_nonce, order_expiry
+           signature, order_nonce, order_expiry, base_token, quote_token,
+           verifying_contract, amount_raw, remaining_amount_raw, price_raw
          )
-         VALUES ($1, $2, $3, $4, $5, $5, 'OPEN', $6, $7, $8)
-         RETURNING id, maker_address, pair, side, price, amount, remaining_amount, status, signature, created_at`,
+         VALUES ($1, $2, $3, $4, $5, $5, 'OPEN', $6, $7, $8, $9, $10, $11, $12, $12, $13)
+         RETURNING id, maker_address, pair, side, price, amount, remaining_amount,
+                   price_raw, amount_raw, remaining_amount_raw, base_token, quote_token,
+                   verifying_contract, status, signature, order_nonce, order_expiry, created_at`,
         [
-          parsed.walletAddress,
-          parsed.pair,
-          parsed.side,
-          parsed.price,
-          parsed.amount,
-          parsed.signature,
-          parsed.nonce,
-          parsed.expiry,
+          orderData.maker,
+          orderData.market.pair,
+          orderData.side,
+          humanPrice,
+          humanAmount,
+          orderData.signature,
+          orderData.nonce,
+          orderData.expiry,
+          orderData.baseToken,
+          orderData.quoteToken,
+          orderData.verifyingContract,
+          orderData.amountRaw,
+          orderData.priceRaw,
         ]
       );
 
@@ -473,60 +631,73 @@ export function createOrdersRouter(
         throw new Error('Failed to insert limit order.');
       }
 
-      const counterSide: OrderSide = parsed.side === 'BUY' ? 'SELL' : 'BUY';
-      const priceOperator = parsed.side === 'BUY' ? '<=' : '>=';
-      const priceSort = parsed.side === 'BUY' ? 'ASC' : 'DESC';
+      const counterSide: OrderSide = orderData.side === 'BUY' ? 'SELL' : 'BUY';
+      const priceOperator = orderData.side === 'BUY' ? '<=' : '>=';
+      const priceSort = orderData.side === 'BUY' ? 'ASC' : 'DESC';
 
       const counterRes = await client.query(
-        `SELECT id, maker_address, pair, side, price, amount, remaining_amount, status, signature, created_at
+        `SELECT id, maker_address, pair, side, price, amount, remaining_amount,
+                price_raw, amount_raw, remaining_amount_raw, base_token, quote_token,
+                verifying_contract, status, signature, order_nonce, order_expiry, created_at
          FROM orders
          WHERE pair = $1
            AND side = $2
            AND status IN ('OPEN', 'PARTIAL')
-           AND remaining_amount > 0
-           AND price ${priceOperator} $3
+           AND remaining_amount_raw > 0
+           AND price_raw ${priceOperator} $3
            AND maker_address <> $4
-         ORDER BY price ${priceSort}, created_at ASC
+           AND (order_expiry IS NULL OR order_expiry > $5)
+         ORDER BY price_raw ${priceSort}, created_at ASC
          FOR UPDATE`,
-        [parsed.pair, counterSide, parsed.price, parsed.walletAddress]
+        [orderData.market.pair, counterSide, orderData.priceRaw, orderData.maker, nowUnix]
       );
 
       const restingOrders = (counterRes.rows as unknown as OrderDbRow[]).map(mapRowToCandidate);
       const matchOutcome = matchOrderAgainstBook(
         {
           id: String(insertedRow.id),
-          makerAddress: parsed.walletAddress,
-          pair: parsed.pair,
-          side: parsed.side,
-          price: parsed.price,
-          amount: parsed.amount,
+          makerAddress: orderData.maker,
+          pair: orderData.market.pair,
+          side: orderData.side,
+          priceRaw: orderData.priceRaw,
+          amountRaw: orderData.amountRaw,
         },
         restingOrders
       );
 
       for (const update of matchOutcome.counterUpdates) {
+        const humanRemaining = formatRawAmount(update.remainingAmountRaw, orderData.market);
         await client.query(
           `UPDATE orders
-           SET remaining_amount = $1, status = $2, updated_at = CURRENT_TIMESTAMP
-           WHERE id = $3`,
-          [update.remainingAmount, update.status, update.id]
+           SET remaining_amount = $1,
+               remaining_amount_raw = $2,
+               status = $3,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $4`,
+          [humanRemaining, update.remainingAmountRaw, update.status, update.id]
         );
       }
 
       const recordedMatches: PublicOrderMatchRecord[] = [];
       for (const execMatch of matchOutcome.matches) {
+        const matchHumanPrice = formatRawPrice(execMatch.priceRaw, orderData.market);
+        const matchHumanAmount = formatRawAmount(execMatch.amountRaw, orderData.market);
         const matchInsertRes = await client.query(
           `INSERT INTO order_matches (
-             buy_order_id, sell_order_id, pair, price, amount, buyer_address, seller_address
+             buy_order_id, sell_order_id, pair, price, amount, price_raw, amount_raw,
+             buyer_address, seller_address
            )
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
-           RETURNING id, buy_order_id, sell_order_id, pair, price, amount, buyer_address, seller_address, created_at`,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           RETURNING id, buy_order_id, sell_order_id, pair, price, amount, price_raw, amount_raw,
+                     buyer_address, seller_address, settlement_status, settlement_tx_hash, settled_at, created_at`,
           [
             execMatch.buyOrderId,
             execMatch.sellOrderId,
             execMatch.pair,
-            execMatch.price,
-            execMatch.amount,
+            matchHumanPrice,
+            matchHumanAmount,
+            execMatch.priceRaw,
+            execMatch.amountRaw,
             execMatch.buyerAddress,
             execMatch.sellerAddress,
           ]
@@ -534,18 +705,32 @@ export function createOrdersRouter(
 
         const matchRow = matchInsertRes.rows[0] as unknown as OrderMatchDbRow | undefined;
         if (matchRow) {
-          recordedMatches.push(mapMatchRow(matchRow));
+          recordedMatches.push(mapMatchRow(matchRow, orderData.market));
         }
       }
 
       let finalOrderRow = insertedRow;
       if (matchOutcome.matches.length > 0) {
+        const incomingHumanRemaining = formatRawAmount(
+          matchOutcome.incomingRemainingAmountRaw,
+          orderData.market
+        );
         const updateIncomingRes = await client.query(
           `UPDATE orders
-           SET remaining_amount = $1, status = $2, updated_at = CURRENT_TIMESTAMP
-           WHERE id = $3
-           RETURNING id, maker_address, pair, side, price, amount, remaining_amount, status, signature, created_at`,
-          [matchOutcome.incomingRemainingAmount, matchOutcome.incomingStatus, insertedRow.id]
+           SET remaining_amount = $1,
+               remaining_amount_raw = $2,
+               status = $3,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $4
+           RETURNING id, maker_address, pair, side, price, amount, remaining_amount,
+                     price_raw, amount_raw, remaining_amount_raw, base_token, quote_token,
+                     verifying_contract, status, signature, order_nonce, order_expiry, created_at`,
+          [
+            incomingHumanRemaining,
+            matchOutcome.incomingRemainingAmountRaw,
+            matchOutcome.incomingStatus,
+            insertedRow.id,
+          ]
         );
         if (updateIncomingRes.rows[0]) {
           finalOrderRow = updateIncomingRes.rows[0] as unknown as OrderDbRow;
@@ -555,7 +740,7 @@ export function createOrdersRouter(
       await client.query('COMMIT');
 
       res.status(201).json({
-        order: mapOrderRow(finalOrderRow),
+        order: mapOrderRow(finalOrderRow, orderData.market),
         matches: recordedMatches,
       });
     } catch (error) {
@@ -586,7 +771,8 @@ export function createOrdersRouter(
       return;
     }
 
-    const parsed = parseCancelOrderPayload(req.body);
+    const settlementContract = getSettlementContractAddress();
+    const parsed = parseCancelOrderPayload(req.body, settlementContract);
     if (!parsed.ok) {
       res.status(400).json({ error: parsed.error });
       return;
@@ -595,10 +781,11 @@ export function createOrdersRouter(
     const isValidSig = verifyCancelOrderSignature(
       {
         orderId,
-        walletAddress: parsed.walletAddress,
+        maker: parsed.maker,
         nonce: parsed.nonce,
       },
-      parsed.signature
+      parsed.signature,
+      settlementContract
     );
 
     if (!isValidSig) {
@@ -611,8 +798,10 @@ export function createOrdersRouter(
         `UPDATE orders
          SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP
          WHERE id = $1 AND maker_address = $2 AND status IN ('OPEN', 'PARTIAL')
-         RETURNING id, maker_address, pair, side, price, amount, remaining_amount, status, signature, created_at`,
-        [orderId, parsed.walletAddress]
+         RETURNING id, maker_address, pair, side, price, amount, remaining_amount,
+                   price_raw, amount_raw, remaining_amount_raw, base_token, quote_token,
+                   verifying_contract, status, signature, order_nonce, order_expiry, created_at`,
+        [orderId, parsed.maker]
       );
 
       const cancelledRow = cancelRes.rows[0] as unknown as OrderDbRow | undefined;
@@ -621,7 +810,8 @@ export function createOrdersRouter(
         return;
       }
 
-      res.json({ order: mapOrderRow(cancelledRow) });
+      const market = getMarketByPair(String(cancelledRow.pair)) ?? getSupportedMarkets()[0];
+      res.json({ order: mapOrderRow(cancelledRow, market) });
     } catch {
       console.error('Database error while cancelling off-chain order.');
       res.status(500).json({ error: 'Failed to cancel order.' });
@@ -650,8 +840,8 @@ export function createOrdersRouter(
              settlement_tx_hash = COALESCE($2, settlement_tx_hash),
              settled_at = ${settledAtExpr}
          WHERE id = $3
-         RETURNING id, buy_order_id, sell_order_id, pair, price, amount, buyer_address, seller_address,
-                   settlement_status, settlement_tx_hash, settled_at, created_at`,
+         RETURNING id, buy_order_id, sell_order_id, pair, price, amount, price_raw, amount_raw,
+                   buyer_address, seller_address, settlement_status, settlement_tx_hash, settled_at, created_at`,
         [parsed.settlementStatus, parsed.settlementTxHash, matchId]
       );
 
@@ -661,7 +851,8 @@ export function createOrdersRouter(
         return;
       }
 
-      res.json({ match: mapMatchRow(updatedRow) });
+      const market = getMarketByPair(String(updatedRow.pair)) ?? getSupportedMarkets()[0];
+      res.json({ match: mapMatchRow(updatedRow, market) });
     } catch {
       console.error('Database error while updating match settlement status.');
       res.status(500).json({ error: 'Failed to update settlement status.' });

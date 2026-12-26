@@ -1,0 +1,24 @@
+{
+  "network": "sepolia",
+  "chainId": 11155111,
+  "deployer": "0xEC7c979C70DD309Ffbd6CF0F5e4C0Bbe6c6d50C6",
+  "settlementContract": "0xa9270105EC4604CDEdcac465aa98f1373495F990",
+  "settlementTxHash": "0x4b059338607d2f0279a89350dacf59a188834211b2a19586ae965eb35709d45a",
+  "tokens": {
+    "cvWETH": {
+      "symbol": "cvWETH",
+      "name": "CryptoVault Wrapped ETH",
+      "decimals": 18,
+      "address": "0x62F4fD4aa813AB16592b71a5F4558eD306E6861F",
+      "deployTxHash": "0x28ace698351c5205854f4f5bc007e18acab894160aaf0120a232a5fb6c2d7138"
+    },
+    "cvUSDC": {
+      "symbol": "cvUSDC",
+      "name": "CryptoVault Test USDC",
+      "decimals": 6,
+      "address": "0xf0A981bBe30cD282bCFfe8deC7cE76Be0A2cC1Ca",
+      "deployTxHash": "0x9f311b28acc1f9ff7e8956250017ae668ef36d1566e16e2b03240fbe4b6d6e07"
+    }
+  },
+  "deployedAt": "2026-12-26T05:55:36.248Z"
+}
