@@ -81,7 +81,7 @@ export function formatScaledDecimal(units: bigint): string {
  * - BUY orders match resting SELL orders with sellPrice <= buyPrice (lowest price first, then oldest).
  * - SELL orders match resting BUY orders with buyPrice >= sellPrice (highest price first, then oldest).
  * - Skips self-trades (`makerAddress === counter.makerAddress`).
- * - Execution price uses the resting maker order's limit price.
+ * - Execution price is always the SELLER's limit price (same rule as CryptoVaultSettlement.sol).
  */
 export function matchOrderAgainstBook(
   incoming: IncomingLimitOrder,
@@ -144,11 +144,12 @@ export function matchOrderAgainstBook(
     });
 
     const isIncomingBuyer = incoming.side === 'BUY';
+    const sellerPrice = isIncomingBuyer ? parsePositiveDecimal(counter.price)! : incomingPrice;
     matches.push({
       buyOrderId: isIncomingBuyer ? incoming.id : counter.id,
       sellOrderId: isIncomingBuyer ? counter.id : incoming.id,
       pair: incoming.pair,
-      price: formatScaledDecimal(parsePositiveDecimal(counter.price)!),
+      price: formatScaledDecimal(sellerPrice),
       amount: formatScaledDecimal(fillAmount),
       buyerAddress: isIncomingBuyer
         ? incoming.makerAddress.toLowerCase()

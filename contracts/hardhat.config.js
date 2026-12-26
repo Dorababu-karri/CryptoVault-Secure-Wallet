@@ -9,6 +9,8 @@ module.exports = {
   solidity: {
     version: '0.8.20',
     settings: {
+      // viaIR fixes "Stack too deep" in settleMatchedOrders (many struct fields + event args)
+      viaIR: true,
       optimizer: {
         enabled: true,
         runs: 200,

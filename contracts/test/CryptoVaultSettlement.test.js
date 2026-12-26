@@ -91,7 +91,7 @@ describe('CryptoVaultSettlement', function () {
     expect(await usdc.balanceOf(seller.address)).to.equal(2400n * 10n ** 6n);
   });
 
-  it('reverts on invalid signature, expiry, cancellation, or overfill', async function () {
+  it('reverts on an invalid signature and on a cancelled order', async function () {
     const { buyer, seller, relayer, weth, usdc, settlement, settlementAddr, domain, types } =
       await deployFixture();
 
@@ -132,5 +132,108 @@ describe('CryptoVaultSettlement', function () {
     await expect(
       settlement.connect(relayer).settleMatchedOrders(buyOrder, validBuySig, sellOrder, sellSig, sellOrder.amount)
     ).to.be.revertedWith('SELL_ORDER_CANCELLED');
+  });
+
+  // ---------- Helpers for edge-case tests ----------
+  async function makeOrders(f, overrides = {}) {
+    const now = (await ethers.provider.getBlock('latest')).timestamp;
+    const base = {
+      baseToken: await f.weth.getAddress(),
+      quoteToken: await f.usdc.getAddress(),
+      amount: ethers.parseUnits('1', 18),
+      price: 2500n * 10n ** 6n,
+      expiry: BigInt(now + 3600),
+    };
+    const buyOrder = { ...base, maker: f.buyer.address, isBuy: true, nonce: 10n, ...overrides.buy };
+    const sellOrder = { ...base, maker: f.seller.address, isBuy: false, nonce: 10n, ...overrides.sell };
+    const buySig = await f.buyer.signTypedData(f.domain, f.types, buyOrder);
+    const sellSig = await f.seller.signTypedData(f.domain, f.types, sellOrder);
+    return { buyOrder, sellOrder, buySig, sellSig };
+  }
+
+  async function approveAll(f) {
+    await f.weth.connect(f.seller).approve(f.settlementAddr, ethers.MaxUint256);
+    await f.usdc.connect(f.buyer).approve(f.settlementAddr, ethers.MaxUint256);
+  }
+
+  it('rejects an expired order', async function () {
+    const f = await deployFixture();
+    await approveAll(f);
+    const now = (await ethers.provider.getBlock('latest')).timestamp;
+    const o = await makeOrders(f, { sell: { expiry: BigInt(now + 10) } });
+    await ethers.provider.send('evm_increaseTime', [60]);
+    await ethers.provider.send('evm_mine', []);
+    await expect(
+      f.settlement.connect(f.relayer).settleMatchedOrders(o.buyOrder, o.buySig, o.sellOrder, o.sellSig, o.sellOrder.amount)
+    ).to.be.revertedWith('SELL_ORDER_EXPIRED');
+  });
+
+  it('supports partial fills and blocks replay / overfill', async function () {
+    const f = await deployFixture();
+    await approveAll(f);
+    const o = await makeOrders(f);
+    const half = ethers.parseUnits('0.5', 18);
+
+    await f.settlement.connect(f.relayer).settleMatchedOrders(o.buyOrder, o.buySig, o.sellOrder, o.sellSig, half);
+    await f.settlement.connect(f.relayer).settleMatchedOrders(o.buyOrder, o.buySig, o.sellOrder, o.sellSig, half);
+    expect(await f.weth.balanceOf(f.buyer.address)).to.equal(ethers.parseUnits('1', 18));
+    expect(await f.usdc.balanceOf(f.seller.address)).to.equal(2500n * 10n ** 6n);
+
+    // Third submission of the same signatures = replay -> overfill
+    await expect(
+      f.settlement.connect(f.relayer).settleMatchedOrders(o.buyOrder, o.buySig, o.sellOrder, o.sellSig, 1n)
+    ).to.be.revertedWith('BUY_OVERFILL');
+  });
+
+  it('executes at the seller price and refunds nothing extra to the buyer', async function () {
+    const f = await deployFixture();
+    await approveAll(f);
+    const o = await makeOrders(f, { sell: { price: 2400n * 10n ** 6n } });
+    await f.settlement.connect(f.relayer).settleMatchedOrders(o.buyOrder, o.buySig, o.sellOrder, o.sellSig, o.sellOrder.amount);
+    expect(await f.usdc.balanceOf(f.seller.address)).to.equal(2400n * 10n ** 6n);
+    expect(await f.usdc.balanceOf(f.buyer.address)).to.equal(10000n * 10n ** 6n - 2400n * 10n ** 6n);
+  });
+
+  it('reverts atomically when the buyer gave no allowance (no tokens move)', async function () {
+    const f = await deployFixture();
+    await f.weth.connect(f.seller).approve(f.settlementAddr, ethers.MaxUint256); // seller only
+    const o = await makeOrders(f);
+    await expect(
+      f.settlement.connect(f.relayer).settleMatchedOrders(o.buyOrder, o.buySig, o.sellOrder, o.sellSig, o.sellOrder.amount)
+    ).to.be.revertedWith('ERC20_TRANSFER_FAILED');
+    // Atomic: seller's WETH did not move even though the WETH leg would have succeeded
+    expect(await f.weth.balanceOf(f.seller.address)).to.equal(ethers.parseUnits('5', 18));
+    expect(await f.weth.balanceOf(f.buyer.address)).to.equal(0n);
+  });
+
+  it('reverts when the seller does not own enough tokens', async function () {
+    const f = await deployFixture();
+    await approveAll(f);
+    const big = ethers.parseUnits('6', 18); // seller only has 5
+    const o = await makeOrders(f, { buy: { amount: big }, sell: { amount: big } });
+    await expect(
+      f.settlement.connect(f.relayer).settleMatchedOrders(o.buyOrder, o.buySig, o.sellOrder, o.sellSig, big)
+    ).to.be.revertedWith('ERC20_TRANSFER_FAILED');
+  });
+
+  it('rejects prices that do not cross and self-trades', async function () {
+    const f = await deployFixture();
+    await approveAll(f);
+    const noCross = await makeOrders(f, { buy: { price: 2000n * 10n ** 6n } });
+    await expect(
+      f.settlement.connect(f.relayer).settleMatchedOrders(noCross.buyOrder, noCross.buySig, noCross.sellOrder, noCross.sellSig, 1n)
+    ).to.be.revertedWith('PRICES_DO_NOT_CROSS');
+
+    const selfBuy = { ...noCross.sellOrder, isBuy: true, price: 2500n * 10n ** 6n, nonce: 99n };
+    const selfSig = await f.seller.signTypedData(f.domain, f.types, selfBuy);
+    await expect(
+      f.settlement.connect(f.relayer).settleMatchedOrders(selfBuy, selfSig, noCross.sellOrder, noCross.sellSig, 1n)
+    ).to.be.revertedWith('SELF_TRADE_NOT_ALLOWED');
+  });
+
+  it('only the maker can cancel their own order', async function () {
+    const f = await deployFixture();
+    const o = await makeOrders(f);
+    await expect(f.settlement.connect(f.relayer).cancelOrder(o.sellOrder)).to.be.revertedWith('NOT_ORDER_MAKER');
   });
 });

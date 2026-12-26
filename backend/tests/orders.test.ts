@@ -256,6 +256,38 @@ async function runOrdersBackendTests() {
     'FIFO matching skips self-trade, fills lowest price first, and records partial fill'
   );
 
+  // Decision: trade price = SELLER's price. Incoming SELL @ 2400 vs resting BUY @ 2500 -> 2400.
+  const sellerPriceResult = matchOrderAgainstBook(
+    {
+      id: 'sell-incoming',
+      makerAddress: '0x5555555555555555555555555555555555555555',
+      pair: 'ETH/USDC',
+      side: 'SELL',
+      price: '2400',
+      amount: '1',
+    },
+    [
+      {
+        id: 'buy-resting',
+        makerAddress: '0x6666666666666666666666666666666666666666',
+        pair: 'ETH/USDC',
+        side: 'BUY',
+        price: '2500',
+        amount: '1',
+        remainingAmount: '1',
+        status: 'OPEN',
+        createdAt: '2026-12-21T00:00:00Z',
+      },
+    ]
+  );
+  assert(
+    sellerPriceResult.matches.length === 1 &&
+      sellerPriceResult.matches[0].price === '2400' &&
+      sellerPriceResult.matches[0].buyOrderId === 'buy-resting' &&
+      sellerPriceResult.matches[0].sellOrderId === 'sell-incoming',
+    "Incoming SELL against resting BUY executes at the SELLER's price (2400), not the buyer's (2500)"
+  );
+
   // --- 3. EIP-712 verification unit checks ---
   const buyer = ethers.Wallet.createRandom();
   const seller = ethers.Wallet.createRandom();
