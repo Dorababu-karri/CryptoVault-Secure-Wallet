@@ -1,4 +1,9 @@
-import { cancelLimitOrder, fetchOrderBook, placeLimitOrder } from './orders';
+import {
+  cancelLimitOrder,
+  fetchOrderBook,
+  fetchWalletReservations,
+  placeLimitOrder,
+} from './orders';
 import { DEFAULT_SETTLEMENT_CONTRACT_ADDRESS } from '../contracts/settlement';
 import { DEFAULT_CVUSDC_ADDRESS, DEFAULT_CVWETH_ADDRESS } from '../contracts/tokens';
 
@@ -162,6 +167,38 @@ async function runOrdersApiTests() {
         'maker,nonce,signature,verifyingContract' &&
       cancelled.status === 'CANCELLED',
     'cancelLimitOrder sends signed DELETE payload and parses cancelled order'
+  );
+
+  // 6. fetchWalletReservations parses per-token reserved amounts
+  const okResFetch = (async () =>
+    new Response(
+      JSON.stringify({
+        walletAddress: sampleAddress,
+        reservations: {
+          cvWETH: {
+            symbol: 'cvWETH',
+            tokenAddress: DEFAULT_CVWETH_ADDRESS,
+            decimals: 18,
+            reservedRaw: '500000000000000000',
+            formattedReserved: '0.5',
+          },
+          cvUSDC: {
+            symbol: 'cvUSDC',
+            tokenAddress: DEFAULT_CVUSDC_ADDRESS,
+            decimals: 6,
+            reservedRaw: '1250000000',
+            formattedReserved: '1250',
+          },
+        },
+      }),
+      { status: 200 }
+    )) as typeof fetch;
+
+  const reservations = await fetchWalletReservations(sampleAddress, okResFetch);
+  assert(
+    reservations.cvWETH.formattedReserved === '0.5' &&
+      reservations.cvUSDC.formattedReserved === '1250',
+    'fetchWalletReservations parses reserved cvWETH and cvUSDC totals'
   );
 
   console.log(`\nResults: ${passed}/${total} passed.`);

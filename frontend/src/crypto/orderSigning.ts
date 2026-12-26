@@ -56,6 +56,7 @@ export const CANCEL_ORDER_EIP712_TYPES = {
 };
 
 const DEFAULT_ORDER_TTL_SECONDS = 86400; // 24 hours
+export const MAX_ORDER_TTL_SECONDS = 7 * 86400; // 7 days max signature lifetime
 
 export interface SignedLimitOrderPayload {
   maker: string;
@@ -95,12 +96,18 @@ export async function signLimitOrder(
     side: 'BUY' | 'SELL';
     price: string;
     amount: string;
+    ttlSeconds?: number;
     verifyingContract?: string;
   }
 ): Promise<SignedLimitOrderPayload> {
   const wallet = new ethers.Wallet(privateKey);
   if (wallet.address.toLowerCase() !== params.walletAddress.toLowerCase()) {
     throw new Error('Active signing key does not match the wallet address.');
+  }
+
+  const ttlSeconds = params.ttlSeconds ?? DEFAULT_ORDER_TTL_SECONDS;
+  if (!Number.isInteger(ttlSeconds) || ttlSeconds <= 0 || ttlSeconds > MAX_ORDER_TTL_SECONDS) {
+    throw new Error('Order expiry duration must be between 1 second and 7 days.');
   }
 
   const market = getMarketConfig(params.pair);
@@ -117,7 +124,7 @@ export async function signLimitOrder(
   }
 
   const nonceBig = generateUint256Nonce();
-  const expiry = Math.floor(Date.now() / 1000) + DEFAULT_ORDER_TTL_SECONDS;
+  const expiry = Math.floor(Date.now() / 1000) + ttlSeconds;
   const isBuy = params.side === 'BUY';
   const makerAddress = ethers.getAddress(wallet.address);
   const baseTokenAddress = ethers.getAddress(market.baseToken.address);

@@ -15,9 +15,20 @@ import { registerWalletNonBlocking } from './api/users';
 import type { WalletRegistrationStatus } from './api/users';
 import { fetchSepoliaEthBalanceNonBlocking } from './api/sepoliaRpc';
 import type { SepoliaBalanceStatus } from './api/sepoliaRpc';
+import {
+  approveTokenAllowance,
+  fetchWalletTokenPositionsNonBlocking,
+  mintTestTokens,
+  revokeTokenAllowance,
+} from './api/erc20Rpc';
+import type {
+  TokenPositionsStatus,
+  TokenTxResult,
+  WalletTokenPosition,
+} from './api/erc20Rpc';
 import { getNavItem } from './config/navigation';
 import type { NavDestination } from './config/navigation';
-import type { TradingPair } from './contracts/tokens';
+import type { ConfiguredTestToken, TradingPair } from './contracts/tokens';
 import { signCancelOrder, signLimitOrder } from './crypto/orderSigning';
 
 interface WalletState {
@@ -39,8 +50,16 @@ export default function App() {
   const [sepoliaBalanceStatus, setSepoliaBalanceStatus] = useState<SepoliaBalanceStatus>('idle');
   const [sepoliaBalanceEth, setSepoliaBalanceEth] = useState<string | null>(null);
   const [sepoliaBalanceError, setSepoliaBalanceError] = useState<string | null>(null);
+  const [tokenPositionsStatus, setTokenPositionsStatus] = useState<TokenPositionsStatus>('idle');
+  const [tokenPositions, setTokenPositions] = useState<Record<
+    ConfiguredTestToken['symbol'],
+    WalletTokenPosition
+  > | null>(null);
+  const [tokenPositionsError, setTokenPositionsError] = useState<string | null>(null);
+
   const registrationRequestIdRef = useRef(0);
   const balanceRequestIdRef = useRef(0);
+  const tokenRequestIdRef = useRef(0);
   const activeAddressRef = useRef<string | null>(null);
 
   const syncPublicWalletRegistration = async (address: string) => {
@@ -97,14 +116,49 @@ export default function App() {
     }
   };
 
+  const syncTokenPositions = async (address: string) => {
+    const requestId = ++tokenRequestIdRef.current;
+    activeAddressRef.current = address;
+    setTokenPositionsStatus('loading');
+    setTokenPositionsError(null);
+
+    const result = await fetchWalletTokenPositionsNonBlocking(address);
+
+    if (
+      tokenRequestIdRef.current !== requestId ||
+      activeAddressRef.current !== address
+    ) {
+      return;
+    }
+
+    if (result.status === 'loaded') {
+      setTokenPositionsStatus('loaded');
+      setTokenPositions(result.positions);
+      setTokenPositionsError(null);
+    } else if (result.status === 'unconfigured') {
+      setTokenPositionsStatus('unconfigured');
+      setTokenPositions(null);
+      setTokenPositionsError(result.message);
+    } else {
+      setTokenPositionsStatus('error');
+      setTokenPositions(null);
+      setTokenPositionsError(result.message);
+    }
+  };
+
   const handleRetryRegistration = () => {
     if (!wallet || registrationStatus === 'syncing') return;
     void syncPublicWalletRegistration(wallet.address);
   };
 
   const handleRefreshBalance = () => {
-    if (!wallet || sepoliaBalanceStatus === 'loading') return;
-    void syncSepoliaBalance(wallet.address);
+    if (!wallet) return;
+    if (sepoliaBalanceStatus !== 'loading') {
+      void syncSepoliaBalance(wallet.address);
+    }
+    if (tokenPositionsStatus !== 'loading') {
+      void syncTokenPositions(wallet.address);
+    }
   };
 
   const handleUnlock = async () => {
@@ -118,36 +172,38 @@ export default function App() {
       if (!payload) throw new Error("No saved wallet data found or corrupted.");
       
       const privateKey = await decryptWallet(payload, unlockPassword);
-      
-      // Reconstruct wallet to derive address
       const restoredWallet = new ethers.Wallet(privateKey);
       
       setWallet({
         address: restoredWallet.address,
         privateKey: privateKey,
-        // mnemonic is not recoverable from private key
       });
-      setHasSavedWallet(false); // Hide the unlock screen
+      setHasSavedWallet(false);
       void syncPublicWalletRegistration(restoredWallet.address);
       void syncSepoliaBalance(restoredWallet.address);
+      void syncTokenPositions(restoredWallet.address);
     } catch (err) {
       console.error(err);
       setUnlockError("Unable to unlock wallet. Check your password or saved wallet data.");
     } finally {
       setIsUnlocking(false);
-      setUnlockPassword(''); // Clear password immediately
+      setUnlockPassword('');
     }
   };
 
   const handleLock = () => {
     registrationRequestIdRef.current += 1;
     balanceRequestIdRef.current += 1;
+    tokenRequestIdRef.current += 1;
     activeAddressRef.current = null;
     setRegistrationStatus('idle');
     setRegistrationMessage(null);
     setSepoliaBalanceStatus('idle');
     setSepoliaBalanceEth(null);
     setSepoliaBalanceError(null);
+    setTokenPositionsStatus('idle');
+    setTokenPositions(null);
+    setTokenPositionsError(null);
     setWallet(null);
     if (hasEncryptedWallet()) {
       setHasSavedWallet(true);
@@ -164,6 +220,7 @@ export default function App() {
     });
     void syncPublicWalletRegistration(newWallet.address);
     void syncSepoliaBalance(newWallet.address);
+    void syncTokenPositions(newWallet.address);
   };
 
   const handleImportComplete = (importedWallet: DerivedImportedWallet) => {
@@ -176,6 +233,7 @@ export default function App() {
     setActivePage('wallet');
     void syncPublicWalletRegistration(importedWallet.address);
     void syncSepoliaBalance(importedWallet.address);
+    void syncTokenPositions(importedWallet.address);
   };
 
   const handleNavigate = (destination: NavDestination) => {
@@ -190,6 +248,7 @@ export default function App() {
     side: 'BUY' | 'SELL';
     price: string;
     amount: string;
+    ttlSeconds?: number;
   }) => {
     if (!wallet) {
       throw new Error('Unlock a wallet before signing an order.');
@@ -207,6 +266,53 @@ export default function App() {
     return signCancelOrder(wallet.privateKey, orderId, wallet.address);
   };
 
+  const handleApproveToken = async (
+    token: ConfiguredTestToken,
+    humanAmount: string
+  ): Promise<TokenTxResult> => {
+    if (!wallet) {
+      throw new Error('Unlock a wallet before approving token allowance.');
+    }
+    const result = await approveTokenAllowance(wallet.privateKey, {
+      walletAddress: wallet.address,
+      token,
+      humanAmount,
+    });
+    void syncSepoliaBalance(wallet.address);
+    void syncTokenPositions(wallet.address);
+    return result;
+  };
+
+  const handleRevokeToken = async (token: ConfiguredTestToken): Promise<TokenTxResult> => {
+    if (!wallet) {
+      throw new Error('Unlock a wallet before revoking token allowance.');
+    }
+    const result = await revokeTokenAllowance(wallet.privateKey, {
+      walletAddress: wallet.address,
+      token,
+    });
+    void syncSepoliaBalance(wallet.address);
+    void syncTokenPositions(wallet.address);
+    return result;
+  };
+
+  const handleMintTestToken = async (
+    token: ConfiguredTestToken,
+    humanAmount: string
+  ): Promise<TokenTxResult> => {
+    if (!wallet) {
+      throw new Error('Unlock a wallet before minting test tokens.');
+    }
+    const result = await mintTestTokens(wallet.privateKey, {
+      walletAddress: wallet.address,
+      token,
+      humanAmount,
+    });
+    void syncSepoliaBalance(wallet.address);
+    void syncTokenPositions(wallet.address);
+    return result;
+  };
+
   const activeNavItem = getNavItem(activePage);
 
   return (
@@ -221,6 +327,14 @@ export default function App() {
         {activePage === 'exchange' ? (
           <ExchangeView
             walletAddress={wallet?.address ?? null}
+            sepoliaBalanceEth={sepoliaBalanceEth}
+            tokenPositionsStatus={tokenPositionsStatus}
+            tokenPositions={tokenPositions}
+            tokenPositionsError={tokenPositionsError}
+            onRefreshBalances={handleRefreshBalance}
+            onApproveToken={handleApproveToken}
+            onRevokeToken={handleRevokeToken}
+            onMintTestToken={handleMintTestToken}
             onNavigateToWallet={() => handleNavigate('wallet')}
             onSignLimitOrder={handleSignLimitOrder}
             onSignCancelOrder={handleSignCancelOrder}
@@ -232,7 +346,13 @@ export default function App() {
             sepoliaBalanceStatus={sepoliaBalanceStatus}
             sepoliaBalanceEth={sepoliaBalanceEth}
             sepoliaBalanceError={sepoliaBalanceError}
+            tokenPositionsStatus={tokenPositionsStatus}
+            tokenPositions={tokenPositions}
+            tokenPositionsError={tokenPositionsError}
             onRefreshBalance={handleRefreshBalance}
+            onApproveToken={handleApproveToken}
+            onRevokeToken={handleRevokeToken}
+            onMintTestToken={handleMintTestToken}
             onNavigateToWallet={() => handleNavigate('wallet')}
             onNavigateToExchange={() => handleNavigate('exchange')}
           />
@@ -291,7 +411,6 @@ export default function App() {
             <button 
               className="mt-6 text-sm text-cv-text-muted hover:text-rose-600 transition-colors"
               onClick={() => {
-                // For testing purposes during this milestone, we allow clearing it to generate a new one
                 if (confirm('Are you sure you want to remove the saved wallet? You will lose access to it.')) {
                   removeEncryptedWallet();
                   setHasSavedWallet(false);

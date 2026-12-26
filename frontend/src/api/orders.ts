@@ -17,9 +17,11 @@ export interface PublicOrderRecord {
   price: string;
   amount: string;
   remainingAmount: string;
+  filledAmount: string;
   priceRaw: string;
   amountRaw: string;
   remainingAmountRaw: string;
+  filledAmountRaw: string;
   nonce: string;
   expiry: number;
   status: OrderStatus;
@@ -111,9 +113,11 @@ function parseOrderRecord(raw: unknown): PublicOrderRecord {
     price,
     amount,
     remainingAmount,
+    filledAmount,
     priceRaw,
     amountRaw,
     remainingAmountRaw,
+    filledAmountRaw,
     nonce,
     expiry,
     status,
@@ -147,9 +151,11 @@ function parseOrderRecord(raw: unknown): PublicOrderRecord {
     price,
     amount,
     remainingAmount,
+    filledAmount: typeof filledAmount === 'string' ? filledAmount : '0',
     priceRaw: typeof priceRaw === 'string' ? priceRaw : '0',
     amountRaw: typeof amountRaw === 'string' ? amountRaw : '0',
     remainingAmountRaw: typeof remainingAmountRaw === 'string' ? remainingAmountRaw : '0',
+    filledAmountRaw: typeof filledAmountRaw === 'string' ? filledAmountRaw : '0',
     nonce: typeof nonce === 'string' ? nonce : '0',
     expiry: typeof expiry === 'number' ? expiry : 0,
     status,
@@ -383,4 +389,70 @@ export async function cancelLimitOrder(
   }
 
   return parseOrderRecord(parsed.order);
+}
+
+export interface TokenReservationInfo {
+  symbol: 'cvWETH' | 'cvUSDC';
+  tokenAddress: string;
+  decimals: number;
+  reservedRaw: string;
+  formattedReserved: string;
+}
+
+export async function fetchWalletReservations(
+  walletAddress: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<Record<'cvWETH' | 'cvUSDC', TokenReservationInfo>> {
+  if (!ETHEREUM_ADDRESS_REGEX.test(walletAddress)) {
+    throw new Error('A valid wallet address is required.');
+  }
+
+  const response = await fetchImpl(
+    `/api/orders/reservations?walletAddress=${encodeURIComponent(walletAddress)}`
+  );
+  let parsed: unknown;
+  try {
+    parsed = await response.json();
+  } catch {
+    throw new Error(`Invalid reservations response (HTTP ${response.status}).`);
+  }
+
+  if (!response.ok) {
+    const serverMessage =
+      isPlainObject(parsed) && typeof parsed.error === 'string'
+        ? parsed.error
+        : `Failed to fetch reservations (HTTP ${response.status}).`;
+    throw new Error(serverMessage);
+  }
+
+  if (!isPlainObject(parsed) || !isPlainObject(parsed.reservations)) {
+    throw new Error('Malformed reservations payload.');
+  }
+
+  const resMap = parsed.reservations as Record<string, unknown>;
+  const parseEntry = (sym: 'cvWETH' | 'cvUSDC', decimals: number): TokenReservationInfo => {
+    const rawEntry = resMap[sym];
+    if (!isPlainObject(rawEntry)) {
+      return {
+        symbol: sym,
+        tokenAddress: '',
+        decimals,
+        reservedRaw: '0',
+        formattedReserved: '0',
+      };
+    }
+    return {
+      symbol: sym,
+      tokenAddress: typeof rawEntry.tokenAddress === 'string' ? rawEntry.tokenAddress : '',
+      decimals: typeof rawEntry.decimals === 'number' ? rawEntry.decimals : decimals,
+      reservedRaw: typeof rawEntry.reservedRaw === 'string' ? rawEntry.reservedRaw : '0',
+      formattedReserved:
+        typeof rawEntry.formattedReserved === 'string' ? rawEntry.formattedReserved : '0',
+    };
+  };
+
+  return {
+    cvWETH: parseEntry('cvWETH', 18),
+    cvUSDC: parseEntry('cvUSDC', 6),
+  };
 }

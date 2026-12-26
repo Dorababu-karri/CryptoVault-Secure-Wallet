@@ -125,6 +125,33 @@ async function runOrderSigningTests() {
   }
   assert(dustRejected, 'Rejects dust orders that round to 0 quote units on-chain');
 
+  // 4b. Custom TTL sets exact expiry bound and rejects > 7 days
+  const shortOrder = await signLimitOrder(wallet.privateKey, {
+    walletAddress: wallet.address,
+    pair: 'cvWETH/cvUSDC',
+    side: 'SELL',
+    price: '2500',
+    amount: '1',
+    ttlSeconds: 900,
+  });
+  const ttlDelta = shortOrder.expiry - Math.floor(Date.now() / 1000);
+  assert(ttlDelta > 890 && ttlDelta <= 905, 'Custom ttlSeconds sets matching 15-minute expiry');
+
+  let longTtlRejected = false;
+  try {
+    await signLimitOrder(wallet.privateKey, {
+      walletAddress: wallet.address,
+      pair: 'cvWETH/cvUSDC',
+      side: 'SELL',
+      price: '2500',
+      amount: '1',
+      ttlSeconds: 8 * 86400,
+    });
+  } catch {
+    longTtlRejected = true;
+  }
+  assert(longTtlRejected, 'Rejects order expiry duration exceeding 7 days');
+
   // 5. Cancel order signing and verification
   const orderId = '00000000-0000-4000-8000-000000000042';
   const signedCancel = await signCancelOrder(wallet.privateKey, orderId, wallet.address);

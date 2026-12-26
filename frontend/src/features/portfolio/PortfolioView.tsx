@@ -3,12 +3,19 @@ import { Card } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
 import { fetchOrderBook } from '../../api/orders';
 import type { OrderBookSnapshot } from '../../api/orders';
+import type {
+  TokenPositionsStatus,
+  TokenTxResult,
+  WalletTokenPosition,
+} from '../../api/erc20Rpc';
 import type { SepoliaBalanceStatus } from '../../api/sepoliaRpc';
 import type { WalletRegistrationStatus } from '../../api/users';
 import {
   formatSettlementStatus,
   getSettlementContractAddress,
 } from '../../contracts/settlement';
+import { getConfiguredTestTokens } from '../../contracts/tokens';
+import type { ConfiguredTestToken } from '../../contracts/tokens';
 
 interface PortfolioViewProps {
   walletAddress: string | null;
@@ -16,7 +23,13 @@ interface PortfolioViewProps {
   sepoliaBalanceStatus: SepoliaBalanceStatus;
   sepoliaBalanceEth: string | null;
   sepoliaBalanceError: string | null;
+  tokenPositionsStatus: TokenPositionsStatus;
+  tokenPositions: Record<ConfiguredTestToken['symbol'], WalletTokenPosition> | null;
+  tokenPositionsError: string | null;
   onRefreshBalance: () => void;
+  onApproveToken: (token: ConfiguredTestToken, humanAmount: string) => Promise<TokenTxResult>;
+  onRevokeToken: (token: ConfiguredTestToken) => Promise<TokenTxResult>;
+  onMintTestToken: (token: ConfiguredTestToken, humanAmount: string) => Promise<TokenTxResult>;
   onNavigateToWallet: () => void;
   onNavigateToExchange: () => void;
 }
@@ -31,15 +44,32 @@ export function PortfolioView({
   sepoliaBalanceStatus,
   sepoliaBalanceEth,
   sepoliaBalanceError,
+  tokenPositionsStatus,
+  tokenPositions,
+  tokenPositionsError,
   onRefreshBalance,
+  onApproveToken,
+  onRevokeToken,
+  onMintTestToken,
   onNavigateToWallet,
   onNavigateToExchange,
 }: PortfolioViewProps) {
   const [book, setBook] = useState<OrderBookSnapshot | null>(null);
   const [isLoadingActivity, setIsLoadingActivity] = useState(Boolean(walletAddress));
   const [activityError, setActivityError] = useState<string | null>(null);
+  const [approveInputs, setApproveInputs] = useState<Record<'cvWETH' | 'cvUSDC', string>>({
+    cvWETH: '',
+    cvUSDC: '',
+  });
+  const [busyTokenAction, setBusyTokenAction] = useState<string | null>(null);
+  const [tokenNotice, setTokenNotice] = useState<{
+    type: 'success' | 'error';
+    text: string;
+    explorerUrl?: string;
+  } | null>(null);
 
   const settlementAddress = getSettlementContractAddress();
+  const configuredTokens = getConfiguredTestTokens();
 
   useEffect(() => {
     if (!walletAddress) {
@@ -72,12 +102,78 @@ export function PortfolioView({
     };
   }, [walletAddress]);
 
+  const handleApprove = async (token: ConfiguredTestToken) => {
+    const raw = approveInputs[token.symbol].trim();
+    if (!raw || busyTokenAction) return;
+    setTokenNotice(null);
+    setBusyTokenAction(`approve-${token.symbol}`);
+    try {
+      const res = await onApproveToken(token, raw);
+      setApproveInputs((prev) => ({ ...prev, [token.symbol]: '' }));
+      setTokenNotice({
+        type: 'success',
+        text: `Approved ${res.formattedAmount} ${token.symbol} for settlement.`,
+        explorerUrl: res.explorerUrl,
+      });
+    } catch (err) {
+      setTokenNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : `Failed to approve ${token.symbol}.`,
+      });
+    } finally {
+      setBusyTokenAction(null);
+    }
+  };
+
+  const handleRevoke = async (token: ConfiguredTestToken) => {
+    if (busyTokenAction) return;
+    setTokenNotice(null);
+    setBusyTokenAction(`revoke-${token.symbol}`);
+    try {
+      const res = await onRevokeToken(token);
+      setTokenNotice({
+        type: 'success',
+        text: `Revoked ${token.symbol} allowance to 0.`,
+        explorerUrl: res.explorerUrl,
+      });
+    } catch (err) {
+      setTokenNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : `Failed to revoke ${token.symbol}.`,
+      });
+    } finally {
+      setBusyTokenAction(null);
+    }
+  };
+
+  const handleMint = async (token: ConfiguredTestToken) => {
+    if (busyTokenAction) return;
+    const defaultMint = token.symbol === 'cvWETH' ? '5' : '5000';
+    setTokenNotice(null);
+    setBusyTokenAction(`mint-${token.symbol}`);
+    try {
+      const res = await onMintTestToken(token, defaultMint);
+      setTokenNotice({
+        type: 'success',
+        text: `Minted ${res.formattedAmount} test ${token.symbol}.`,
+        explorerUrl: res.explorerUrl,
+      });
+    } catch (err) {
+      setTokenNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : `Failed to mint ${token.symbol}.`,
+      });
+    } finally {
+      setBusyTokenAction(null);
+    }
+  };
+
   if (!walletAddress) {
     return (
       <Card className="max-w-lg w-full text-center py-10 animate-in fade-in slide-in-from-bottom-4">
         <h2 className="text-2xl font-bold text-cv-text-primary mb-2">Portfolio</h2>
         <p className="text-sm text-cv-text-secondary mb-6">
-          Unlock, create, or import a local wallet to view your Sepolia ETH balance, open orders, and settlement status.
+          Unlock, create, or import a local wallet to view your Sepolia ETH &amp; ERC-20 balances, approvals, open orders, and settlement status.
         </p>
         <Button onClick={onNavigateToWallet} variant="primary">
           Go to Wallet
@@ -143,10 +239,12 @@ export function PortfolioView({
             <button
               type="button"
               onClick={onRefreshBalance}
-              disabled={sepoliaBalanceStatus === 'loading'}
+              disabled={sepoliaBalanceStatus === 'loading' || tokenPositionsStatus === 'loading'}
               className="mt-3 text-xs font-semibold text-cv-accent hover:underline disabled:opacity-50"
             >
-              {sepoliaBalanceStatus === 'loading' ? 'Checking...' : 'Refresh Balance'}
+              {sepoliaBalanceStatus === 'loading' || tokenPositionsStatus === 'loading'
+                ? 'Checking...'
+                : 'Refresh All Balances'}
             </button>
           )}
         </Card>
@@ -173,17 +271,136 @@ export function PortfolioView({
           <span className="block text-xs font-semibold text-cv-text-muted uppercase tracking-widest mb-2">
             Settlement Contract
           </span>
-          {settlementAddress ? (
-            <p className="text-xs font-mono text-emerald-600 break-all">
-              {shortenAddress(settlementAddress)} (Configured)
-            </p>
-          ) : (
-            <p className="text-xs text-cv-text-secondary">
-              Not configured (set VITE_SETTLEMENT_CONTRACT_ADDRESS after Sepolia deployment).
-            </p>
-          )}
+          <p className="text-xs font-mono text-emerald-600 break-all">
+            {shortenAddress(settlementAddress)} (Configured)
+          </p>
+          <a
+            href={`https://sepolia.etherscan.io/address/${settlementAddress}`}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-block mt-2 text-xs text-cv-accent hover:underline"
+          >
+            View on Sepolia Etherscan
+          </a>
         </Card>
       </div>
+
+      {/* ERC-20 Token Balances & Allowances */}
+      <Card className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold uppercase tracking-widest text-cv-text-muted">
+            Sepolia ERC-20 Tokens &amp; Allowances
+          </h2>
+          {tokenPositionsStatus === 'loading' && (
+            <span className="text-xs text-cv-text-muted">Reading Sepolia contracts...</span>
+          )}
+        </div>
+
+        {tokenPositionsError && <p className="text-xs text-rose-500">{tokenPositionsError}</p>}
+
+        {tokenNotice && (
+          <div
+            role="status"
+            className={`text-xs font-medium flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border ${
+              tokenNotice.type === 'success'
+                ? 'bg-emerald-50/70 border-emerald-200 text-emerald-700'
+                : 'bg-rose-50/70 border-rose-200 text-rose-600'
+            }`}
+          >
+            <span>{tokenNotice.text}</span>
+            {tokenNotice.explorerUrl && (
+              <a
+                href={tokenNotice.explorerUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="font-mono underline font-semibold"
+              >
+                Sepolia Etherscan
+              </a>
+            )}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {configuredTokens.map((token) => {
+            const pos = tokenPositions?.[token.symbol];
+            const hasAllowance = BigInt(pos?.allowanceRaw ?? '0') > 0n;
+
+            return (
+              <div
+                key={token.symbol}
+                className="bg-cv-surface-dark border border-cv-border rounded-xl p-4 space-y-3"
+              >
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-sm font-bold text-cv-text-primary">{token.symbol}</p>
+                    <p className="text-[11px] text-cv-text-muted font-mono">
+                      {shortenAddress(token.address)} · {token.decimals} decimals
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleMint(token)}
+                    disabled={Boolean(busyTokenAction)}
+                    className="px-2.5 py-1 rounded-md border border-cv-accent/30 bg-cv-accent/10 hover:bg-cv-accent/20 text-xs font-semibold text-cv-accent disabled:opacity-50"
+                  >
+                    {busyTokenAction === `mint-${token.symbol}`
+                      ? 'Minting...'
+                      : `Get Test ${token.symbol}`}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 text-xs font-mono bg-cv-surface border border-cv-border rounded-lg p-2.5">
+                  <div>
+                    <span className="block text-[11px] font-sans text-cv-text-muted">Balance</span>
+                    <span className="font-bold text-cv-text-primary">
+                      {pos?.formattedBalance ?? '0'} {token.symbol}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] font-sans text-cv-text-muted">
+                      Approved Allowance
+                    </span>
+                    <span className="font-bold text-cv-text-primary">
+                      {pos?.formattedAllowance ?? '0'} {token.symbol}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    placeholder={`Limited ${token.symbol}`}
+                    value={approveInputs[token.symbol]}
+                    disabled={Boolean(busyTokenAction)}
+                    onChange={(e) =>
+                      setApproveInputs((prev) => ({ ...prev, [token.symbol]: e.target.value }))
+                    }
+                    className="flex-1 bg-cv-surface border border-cv-border rounded-lg px-2.5 py-1.5 text-xs font-mono text-cv-text-primary focus:outline-none focus:ring-2 focus:ring-cv-accent"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleApprove(token)}
+                    disabled={Boolean(busyTokenAction) || !approveInputs[token.symbol].trim()}
+                    className="px-3 py-1.5 rounded-lg bg-cv-accent text-white text-xs font-semibold hover:bg-cv-accent/90 disabled:opacity-50"
+                  >
+                    {busyTokenAction === `approve-${token.symbol}` ? '...' : 'Approve'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleRevoke(token)}
+                    disabled={Boolean(busyTokenAction) || !hasAllowance}
+                    className="px-2.5 py-1.5 rounded-lg border border-rose-300 text-rose-600 hover:bg-rose-50 text-xs font-semibold disabled:opacity-40"
+                  >
+                    {busyTokenAction === `revoke-${token.symbol}` ? '...' : 'Revoke'}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </Card>
 
       {/* Orders & Matches */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -203,16 +420,21 @@ export function PortfolioView({
                 className="flex items-center justify-between gap-2 bg-cv-surface-dark border border-cv-border rounded-lg px-3 py-2 text-xs font-mono"
               >
                 <div>
-                  <span
-                    className={`font-semibold mr-2 ${
-                      order.side === 'BUY' ? 'text-emerald-600' : 'text-rose-600'
-                    }`}
-                  >
-                    {order.side}
-                  </span>
-                  <span>
-                    {order.remainingAmount}/{order.amount} cvWETH @ {order.price} cvUSDC
-                  </span>
+                  <div>
+                    <span
+                      className={`font-semibold mr-2 ${
+                        order.side === 'BUY' ? 'text-emerald-600' : 'text-rose-600'
+                      }`}
+                    >
+                      {order.side}
+                    </span>
+                    <span>
+                      {order.remainingAmount}/{order.amount} cvWETH @ {order.price} cvUSDC
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-cv-text-muted mt-0.5">
+                    Filled: {order.filledAmount} cvWETH
+                  </div>
                 </div>
                 {order.signed && (
                   <span className="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-cv-accent/10 text-cv-accent font-sans font-semibold">
@@ -244,9 +466,14 @@ export function PortfolioView({
                     {match.amount} cvWETH @ {match.price} cvUSDC
                   </span>
                   {match.settlementTxHash && (
-                    <span className="block text-[10px] text-cv-text-muted mt-0.5">
+                    <a
+                      href={`https://sepolia.etherscan.io/tx/${match.settlementTxHash}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="block text-[10px] text-cv-accent hover:underline mt-0.5"
+                    >
                       tx: {shortenAddress(match.settlementTxHash)}
-                    </span>
+                    </a>
                   )}
                 </div>
                 <span className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-cv-surface text-cv-text-secondary border border-cv-border font-sans font-semibold">

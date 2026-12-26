@@ -4,19 +4,21 @@ import { createUsersRouter } from './routes/users';
 import type { DbQueryFn } from './routes/users';
 import { createOrdersRouter } from './routes/orders';
 import type { GenericDbQueryFn, OrderDbClient } from './routes/orders';
+import type { OnChainTokenChecker } from './services/sepoliaTokenChecker';
 
 export interface AppDependencies {
   query: DbQueryFn;
   checkConnection: () => Promise<unknown>;
   getClient?: () => Promise<OrderDbClient>;
+  tokenChecker?: OnChainTokenChecker;
 }
 
 /**
  * Creates the Express application without binding a port or importing live DB config,
- * allowing offline HTTP route tests with a mock database.
+ * allowing offline HTTP route tests with a mock database and mock on-chain checker.
  * Routing under `/api` is compatible with Vite same-origin dev proxying without CORS.
  */
-export function createApp({ query, checkConnection, getClient }: AppDependencies) {
+export function createApp({ query, checkConnection, getClient, tokenChecker }: AppDependencies) {
   const app = express();
 
   app.use(express.json());
@@ -60,7 +62,10 @@ export function createApp({ query, checkConnection, getClient }: AppDependencies
   app.use('/api/users', createUsersRouter(query));
 
   // Off-chain limit order book & FIFO price-time matching endpoints
-  app.use('/api/orders', createOrdersRouter(query as unknown as GenericDbQueryFn, getClient));
+  app.use(
+    '/api/orders',
+    createOrdersRouter(query as unknown as GenericDbQueryFn, getClient, tokenChecker)
+  );
 
   return app;
 }

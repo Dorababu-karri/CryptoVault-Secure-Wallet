@@ -1,8 +1,10 @@
 import { checkConnection, getClient, query } from './db';
 import { createApp } from './app';
+import { createSepoliaTokenChecker } from './services/sepoliaTokenChecker';
 
 const PORT = 3000;
-const app = createApp({ query, checkConnection, getClient });
+const tokenChecker = createSepoliaTokenChecker();
+const app = createApp({ query, checkConnection, getClient, tokenChecker });
 
 // Start the server
 app.listen(PORT, () => {

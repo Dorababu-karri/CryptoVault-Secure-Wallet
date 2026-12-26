@@ -132,10 +132,16 @@ You can look it up on a Sepolia block explorer such as sepolia.etherscan.io.
 
 ## Implemented vs planned
 
-Implemented: wallet create/import/encrypt/unlock/lock, public wallet registration, Sepolia ETH
-balance, Sepolia deployment of `CryptoVaultSettlement`, `cvWETH`, and `cvUSDC`, unified EIP-712 contract `Order` signing across frontend/backend/contract, off-chain order book and seller-price matching engine, settlement status tracking API, portfolio view, local RAG assistant service.
+Implemented: wallet create/import/encrypt/unlock/lock, public wallet registration, Sepolia ETH &
+ERC-20 (`cvWETH`, `cvUSDC`) balances, testnet faucet minting (`faucetMint`), limited ERC-20 settlement
+approvals and revocations (`approve(0)`), Sepolia deployment of `CryptoVaultSettlement`, `cvWETH`, and
+`cvUSDC`, unified EIP-712 contract `Order` signing across frontend/backend/contract, pre-order on-chain
+balance/allowance/reservation/expiry enforcement, off-chain order book and seller-price matching engine,
+settlement status tracking API, portfolio view, local RAG assistant service.
 
-Planned: ERC-20 balance, faucet and limited approval screens, pre-order balance/allowance/reservation checks, server relayer settlement submission (with minimum trade amount) and on-chain receipt/event verification, multi-ERC-20 token registry + pair selector + `cvDCT/cvUSDC`, safe signing confirmation screen.
+Planned: server relayer settlement submission (with minimum trade amount) and on-chain receipt/event
+verification before marking trades settled, multi-ERC-20 token registry + pair selector + `cvDCT/cvUSDC`,
+safe signing confirmation screen.
 
 ## Known security limitations
 A browser wallet is not equivalent to a hardware wallet. Risks include malicious browser extensions,

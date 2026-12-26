@@ -1,3 +1,4 @@
+import { ethers } from 'ethers';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import {
@@ -11,7 +12,7 @@ import {
   SEPOLIA_CHAIN_ID,
   stripTrailingZeros,
 } from '../config/markets';
-import type { MarketPairDefinition, TradingPair } from '../config/markets';
+import type { MarketPairDefinition, TokenDefinition, TradingPair } from '../config/markets';
 import {
   matchOrderAgainstBook,
   parsePositiveUint256,
@@ -26,11 +27,15 @@ import {
   verifyCancelOrderSignature,
   verifyOrderSignature,
 } from '../services/eip712';
+import { TokenRpcUnavailableError } from '../services/sepoliaTokenChecker';
+import type { OnChainTokenChecker } from '../services/sepoliaTokenChecker';
 
 const ETHEREUM_ADDRESS_REGEX = /^0x[0-9a-fA-F]{40}$/;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SIGNATURE_REGEX = /^0x[0-9a-fA-F]{130}$/;
 const TX_HASH_REGEX = /^0x[0-9a-fA-F]{64}$/;
+
+export const MAX_ORDER_TTL_SECONDS = 7 * 86400; // 7 days max signature lifetime
 
 export interface OrderDbRow {
   id: string;
@@ -95,9 +100,11 @@ export interface PublicOrderRecord {
   price: string;
   amount: string;
   remainingAmount: string;
+  filledAmount: string;
   priceRaw: string;
   amountRaw: string;
   remainingAmountRaw: string;
+  filledAmountRaw: string;
   nonce: string;
   expiry: number;
   status: OrderStatus;
@@ -122,6 +129,14 @@ export interface PublicOrderMatchRecord {
   createdAt: string;
 }
 
+export interface TokenReservationSummary {
+  symbol: TokenDefinition['symbol'];
+  tokenAddress: string;
+  decimals: number;
+  reservedRaw: string;
+  formattedReserved: string;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -130,11 +145,19 @@ function toIsoString(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : String(value);
 }
 
+function formatTokenRaw(raw: bigint, token: TokenDefinition): string {
+  return stripTrailingZeros(ethers.formatUnits(raw, token.decimals));
+}
+
 function mapOrderRow(row: OrderDbRow, market: MarketPairDefinition): PublicOrderRecord {
   const makerLower = String(row.maker_address).toLowerCase();
   const priceRaw = String(row.price_raw ?? '0');
   const amountRaw = String(row.amount_raw ?? '0');
   const remainingAmountRaw = String(row.remaining_amount_raw ?? '0');
+  const amountBig = BigInt(amountRaw);
+  const remainingBig = BigInt(remainingAmountRaw);
+  const filledBig = amountBig > remainingBig ? amountBig - remainingBig : 0n;
+  const filledAmountRaw = filledBig.toString(10);
 
   return {
     id: String(row.id),
@@ -156,9 +179,11 @@ function mapOrderRow(row: OrderDbRow, market: MarketPairDefinition): PublicOrder
       row.remaining_amount_raw !== undefined && row.remaining_amount_raw !== null
         ? formatRawAmount(remainingAmountRaw, market)
         : stripTrailingZeros(String(row.remaining_amount)),
+    filledAmount: formatRawAmount(filledAmountRaw, market),
     priceRaw,
     amountRaw,
     remainingAmountRaw,
+    filledAmountRaw,
     nonce: String(row.order_nonce ?? '0'),
     expiry: Number(row.order_expiry ?? 0),
     status: row.status,
@@ -189,6 +214,106 @@ function mapMatchRow(row: OrderMatchDbRow, market: MarketPairDefinition): Public
     settledAt: row.settled_at ? toIsoString(row.settled_at) : null,
     createdAt: toIsoString(row.created_at),
   };
+}
+
+/**
+ * Computes total raw token units currently promised by `makerLower` for `tokenLower` across:
+ *   1) Non-expired OPEN / PARTIAL orders (remaining_amount_raw for SELL baseToken, quote equivalent for BUY quoteToken)
+ *   2) Unsettled (PENDING / SUBMITTED) order_matches where the on-chain transfer has not settled yet.
+ */
+export async function computeMakerTokenReservation(
+  dbExec: GenericDbQueryFn,
+  makerLower: string,
+  tokenLower: string,
+  nowUnix: number
+): Promise<bigint> {
+  let reserved = 0n;
+
+  // 1a. Open/partial non-expired SELL orders where tokenLower is base_token
+  const openSellRes = await dbExec(
+    `SELECT remaining_amount_raw
+     FROM orders
+     WHERE maker_address = $1
+       AND side = 'SELL'
+       AND LOWER(base_token) = $2
+       AND status IN ('OPEN', 'PARTIAL')
+       AND remaining_amount_raw > 0
+       AND (order_expiry IS NULL OR order_expiry > $3)`,
+    [makerLower, tokenLower, nowUnix]
+  );
+  for (const row of openSellRes.rows) {
+    if (row.remaining_amount_raw !== undefined && row.remaining_amount_raw !== null) {
+      reserved += BigInt(String(row.remaining_amount_raw));
+    }
+  }
+
+  // 1b. Open/partial non-expired BUY orders where tokenLower is quote_token
+  const openBuyRes = await dbExec(
+    `SELECT remaining_amount_raw, price_raw
+     FROM orders
+     WHERE maker_address = $1
+       AND side = 'BUY'
+       AND LOWER(quote_token) = $2
+       AND status IN ('OPEN', 'PARTIAL')
+       AND remaining_amount_raw > 0
+       AND (order_expiry IS NULL OR order_expiry > $3)`,
+    [makerLower, tokenLower, nowUnix]
+  );
+  for (const row of openBuyRes.rows) {
+    if (
+      row.remaining_amount_raw !== undefined &&
+      row.remaining_amount_raw !== null &&
+      row.price_raw !== undefined &&
+      row.price_raw !== null
+    ) {
+      reserved += computeQuoteAmountRaw(
+        BigInt(String(row.remaining_amount_raw)),
+        BigInt(String(row.price_raw))
+      );
+    }
+  }
+
+  // 2a. Unsettled matches where makerLower is seller of base_token = tokenLower
+  const pendingSellMatchesRes = await dbExec(
+    `SELECT om.amount_raw
+     FROM order_matches om
+     JOIN orders so ON so.id = om.sell_order_id
+     WHERE om.seller_address = $1
+       AND LOWER(so.base_token) = $2
+       AND COALESCE(om.settlement_status, 'PENDING') IN ('PENDING', 'SUBMITTED')`,
+    [makerLower, tokenLower]
+  );
+  for (const row of pendingSellMatchesRes.rows) {
+    if (row.amount_raw !== undefined && row.amount_raw !== null) {
+      reserved += BigInt(String(row.amount_raw));
+    }
+  }
+
+  // 2b. Unsettled matches where makerLower is buyer of quote_token = tokenLower
+  const pendingBuyMatchesRes = await dbExec(
+    `SELECT om.amount_raw, om.price_raw
+     FROM order_matches om
+     JOIN orders bo ON bo.id = om.buy_order_id
+     WHERE om.buyer_address = $1
+       AND LOWER(bo.quote_token) = $2
+       AND COALESCE(om.settlement_status, 'PENDING') IN ('PENDING', 'SUBMITTED')`,
+    [makerLower, tokenLower]
+  );
+  for (const row of pendingBuyMatchesRes.rows) {
+    if (
+      row.amount_raw !== undefined &&
+      row.amount_raw !== null &&
+      row.price_raw !== undefined &&
+      row.price_raw !== null
+    ) {
+      reserved += computeQuoteAmountRaw(
+        BigInt(String(row.amount_raw)),
+        BigInt(String(row.price_raw))
+      );
+    }
+  }
+
+  return reserved;
 }
 
 export function parseSettlementUpdatePayload(body: unknown):
@@ -382,8 +507,13 @@ export function parseCreateOrderPayload(
     return { ok: false, error: 'expiry must be a positive integer Unix timestamp in seconds.' };
   }
 
-  if (expiry <= Math.floor(Date.now() / 1000)) {
+  const nowUnix = Math.floor(Date.now() / 1000);
+  if (expiry <= nowUnix) {
     return { ok: false, error: 'Order signature has expired.' };
+  }
+
+  if (expiry > nowUnix + MAX_ORDER_TTL_SECONDS) {
+    return { ok: false, error: 'Order expiry cannot exceed 7 days.' };
   }
 
   if (typeof signature !== 'string' || !SIGNATURE_REGEX.test(signature)) {
@@ -469,11 +599,13 @@ export function parseCancelOrderPayload(
 
 /**
  * Creates the `/api/orders` router using the single CryptoVaultSettlement.sol EIP-712
- * Order format across frontend, backend, and Sepolia smart contract.
+ * Order format across frontend, backend, and Sepolia smart contract, with on-chain
+ * balance, allowance, open-order reservation, and expiry enforcement.
  */
 export function createOrdersRouter(
   dbQuery: GenericDbQueryFn,
-  getClient?: () => Promise<OrderDbClient>
+  getClient?: () => Promise<OrderDbClient>,
+  tokenChecker?: OnChainTokenChecker
 ): Router {
   const router = Router();
 
@@ -483,6 +615,51 @@ export function createOrdersRouter(
       settlementContract: getSettlementContractAddress(),
       markets: getSupportedMarkets(),
     });
+  });
+
+  router.get('/reservations', async (req: Request, res: Response) => {
+    const rawWallet = typeof req.query.walletAddress === 'string' ? req.query.walletAddress.trim() : '';
+    if (!ETHEREUM_ADDRESS_REGEX.test(rawWallet)) {
+      res.status(400).json({
+        error: 'walletAddress query parameter must be a valid Ethereum address.',
+      });
+      return;
+    }
+
+    const makerLower = rawWallet.toLowerCase();
+    const nowUnix = Math.floor(Date.now() / 1000);
+    const uniqueTokens = new Map<string, TokenDefinition>();
+    for (const m of getSupportedMarkets()) {
+      uniqueTokens.set(m.baseToken.address.toLowerCase(), m.baseToken);
+      uniqueTokens.set(m.quoteToken.address.toLowerCase(), m.quoteToken);
+    }
+
+    try {
+      const reservations: Record<string, TokenReservationSummary> = {};
+      for (const [tokenLower, tokenDef] of uniqueTokens.entries()) {
+        const reservedRaw = await computeMakerTokenReservation(
+          dbQuery,
+          makerLower,
+          tokenLower,
+          nowUnix
+        );
+        reservations[tokenDef.symbol] = {
+          symbol: tokenDef.symbol,
+          tokenAddress: tokenDef.address,
+          decimals: tokenDef.decimals,
+          reservedRaw: reservedRaw.toString(10),
+          formattedReserved: formatTokenRaw(reservedRaw, tokenDef),
+        };
+      }
+
+      res.json({
+        walletAddress: makerLower,
+        reservations,
+      });
+    } catch {
+      console.error('Database error while computing token reservations.');
+      res.status(500).json({ error: 'Failed to load token reservations.' });
+    }
   });
 
   router.get('/', async (req: Request, res: Response) => {
@@ -595,9 +772,111 @@ export function createOrdersRouter(
     const humanAmount = formatRawAmount(orderData.amountRaw, orderData.market);
     const nowUnix = Math.floor(Date.now() / 1000);
 
+    const spendToken: TokenDefinition = orderData.isBuy
+      ? orderData.market.quoteToken
+      : orderData.market.baseToken;
+    const requiredNewRaw: bigint = orderData.isBuy
+      ? computeQuoteAmountRaw(BigInt(orderData.amountRaw), BigInt(orderData.priceRaw))
+      : BigInt(orderData.amountRaw);
+
     const client = await getClient();
     try {
       await client.query('BEGIN');
+
+      // 1. Pre-check duplicate nonce so replay attempts return 409 immediately
+      const existingNonceRes = await client.query(
+        `SELECT id FROM orders WHERE maker_address = $1 AND order_nonce = $2 LIMIT 1`,
+        [orderData.maker, orderData.nonce]
+      );
+      if (existingNonceRes.rows.length > 0) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: 'Duplicate order nonce. Please re-sign the order.' });
+        return;
+      }
+
+      // 2. Enforce on-chain ERC-20 balance, settlement allowance, and open-order reservations
+      if (tokenChecker) {
+        const reservedRaw = await computeMakerTokenReservation(
+          client.query.bind(client),
+          orderData.maker,
+          spendToken.address.toLowerCase(),
+          nowUnix
+        );
+
+        let balanceRaw: bigint;
+        let allowanceRaw: bigint;
+        try {
+          const snapshot = await tokenChecker({
+            tokenAddress: spendToken.address,
+            ownerAddress: orderData.maker,
+            spenderAddress: settlementContract,
+          });
+          balanceRaw = snapshot.balanceRaw;
+          allowanceRaw = snapshot.allowanceRaw;
+        } catch (rpcErr) {
+          await client.query('ROLLBACK');
+          const msg =
+            rpcErr instanceof TokenRpcUnavailableError
+              ? rpcErr.message
+              : 'Unable to verify on-chain token balance and allowance via Sepolia RPC.';
+          res.status(503).json({ error: msg });
+          return;
+        }
+
+        if (balanceRaw < requiredNewRaw) {
+          await client.query('ROLLBACK');
+          res.status(400).json({
+            error: `Insufficient on-chain ${spendToken.symbol} balance (have ${formatTokenRaw(
+              balanceRaw,
+              spendToken
+            )} ${spendToken.symbol}, need ${formatTokenRaw(requiredNewRaw, spendToken)} ${
+              spendToken.symbol
+            }).`,
+          });
+          return;
+        }
+
+        if (balanceRaw < reservedRaw + requiredNewRaw) {
+          await client.query('ROLLBACK');
+          res.status(400).json({
+            error: `Insufficient available ${spendToken.symbol} balance after open-order reservations (on-chain ${formatTokenRaw(
+              balanceRaw,
+              spendToken
+            )}, reserved ${formatTokenRaw(reservedRaw, spendToken)}, need ${formatTokenRaw(
+              requiredNewRaw,
+              spendToken
+            )} ${spendToken.symbol}).`,
+          });
+          return;
+        }
+
+        if (allowanceRaw < requiredNewRaw) {
+          await client.query('ROLLBACK');
+          res.status(400).json({
+            error: `Insufficient ${spendToken.symbol} allowance approved for settlement contract (approved ${formatTokenRaw(
+              allowanceRaw,
+              spendToken
+            )} ${spendToken.symbol}, need ${formatTokenRaw(requiredNewRaw, spendToken)} ${
+              spendToken.symbol
+            }). Approve ${spendToken.symbol} first.`,
+          });
+          return;
+        }
+
+        if (allowanceRaw < reservedRaw + requiredNewRaw) {
+          await client.query('ROLLBACK');
+          res.status(400).json({
+            error: `Insufficient available ${spendToken.symbol} allowance after open-order reservations (approved ${formatTokenRaw(
+              allowanceRaw,
+              spendToken
+            )}, reserved ${formatTokenRaw(reservedRaw, spendToken)}, need ${formatTokenRaw(
+              requiredNewRaw,
+              spendToken
+            )} ${spendToken.symbol}). Increase approval first.`,
+          });
+          return;
+        }
+      }
 
       const insertOrderRes = await client.query(
         `INSERT INTO orders (
@@ -652,7 +931,37 @@ export function createOrdersRouter(
         [orderData.market.pair, counterSide, orderData.priceRaw, orderData.maker, nowUnix]
       );
 
-      const restingOrders = (counterRes.rows as unknown as OrderDbRow[]).map(mapRowToCandidate);
+      let restingOrders = (counterRes.rows as unknown as OrderDbRow[]).map(mapRowToCandidate);
+
+      // Filter out any resting counter-order whose maker later revoked allowance or moved tokens
+      if (tokenChecker && restingOrders.length > 0) {
+        const counterSpendToken =
+          counterSide === 'SELL' ? orderData.market.baseToken : orderData.market.quoteToken;
+        const backedCandidates: BookOrderCandidate[] = [];
+        for (const candidate of restingOrders) {
+          const candidateRequiredRaw =
+            candidate.side === 'SELL'
+              ? BigInt(candidate.remainingAmountRaw)
+              : computeQuoteAmountRaw(
+                  BigInt(candidate.remainingAmountRaw),
+                  BigInt(candidate.priceRaw)
+                );
+          try {
+            const snap = await tokenChecker({
+              tokenAddress: counterSpendToken.address,
+              ownerAddress: candidate.makerAddress,
+              spenderAddress: settlementContract,
+            });
+            if (snap.balanceRaw >= candidateRequiredRaw && snap.allowanceRaw >= candidateRequiredRaw) {
+              backedCandidates.push(candidate);
+            }
+          } catch {
+            // Skip unverifiable counter-order rather than creating an unbacked match
+          }
+        }
+        restingOrders = backedCandidates;
+      }
+
       const matchOutcome = matchOrderAgainstBook(
         {
           id: String(insertedRow.id),
