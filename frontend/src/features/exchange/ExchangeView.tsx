@@ -7,6 +7,7 @@ import {
   fetchOrderBook,
   fetchWalletReservations,
   placeLimitOrder,
+  settleOrderMatchViaRelayer,
 } from '../../api/orders';
 import type {
   OrderBookSnapshot,
@@ -18,7 +19,10 @@ import type {
   TokenTxResult,
   WalletTokenPosition,
 } from '../../api/erc20Rpc';
-import { getSettlementContractAddress } from '../../contracts/settlement';
+import {
+  formatSettlementStatus,
+  getSettlementContractAddress,
+} from '../../contracts/settlement';
 import {
   computeQuoteAmountRaw,
   formatQuoteAmountHuman,
@@ -125,9 +129,12 @@ export function ExchangeView({
   const [ttlSeconds, setTtlSeconds] = useState<number>(86400);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
-  const [orderNotice, setOrderNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(
-    null
-  );
+  const [settlingMatchId, setSettlingMatchId] = useState<string | null>(null);
+  const [orderNotice, setOrderNotice] = useState<{
+    type: 'success' | 'error';
+    text: string;
+    txHash?: string | null;
+  } | null>(null);
 
   const [approveInputs, setApproveInputs] = useState<Record<'cvWETH' | 'cvUSDC', string>>({
     cvWETH: '',
@@ -287,14 +294,29 @@ export function ExchangeView({
       const result = await placeLimitOrder(signedOrder);
 
       const matchCount = result.matches.length;
-      const summary =
-        matchCount > 0
-          ? `Signed contract Order ${result.order.status.toLowerCase()} with ${matchCount} off-chain match${
-              matchCount > 1 ? 'es' : ''
-            } (seller's price).`
-          : `Signed limit ${result.order.side} Order placed in off-chain order book.`;
+      const settledMatch = result.matches.find((m) => m.settlementStatus === 'SETTLED');
+      const unsponsoredMatch = result.matches.find(
+        (m) => !m.gasSponsoredEligible && m.settlementStatus === 'PENDING'
+      );
 
-      setOrderNotice({ type: 'success', text: summary });
+      let summary: string;
+      if (settledMatch) {
+        summary = `Matched & Settled On-Chain (Gas Sponsored by Relayer): ${settledMatch.amount} ${market.baseToken.symbol} @ ${settledMatch.price} ${market.quoteToken.symbol}.`;
+      } else if (unsponsoredMatch) {
+        summary = `Matched off-chain (${unsponsoredMatch.quoteAmount} ${market.quoteToken.symbol}) — below ${unsponsoredMatch.minSponsoredQuote} ${market.quoteToken.symbol} relayer minimum, left Pending.`;
+      } else if (matchCount > 0) {
+        summary = `Order ${result.order.status.toLowerCase()} with ${matchCount} match${
+          matchCount > 1 ? 'es' : ''
+        }.`;
+      } else {
+        summary = `Signed limit ${result.order.side} Order placed in off-chain order book.`;
+      }
+
+      setOrderNotice({
+        type: 'success',
+        text: summary,
+        txHash: settledMatch?.settlementTxHash ?? null,
+      });
       setPrice('');
       setAmount('');
       await loadBook();
@@ -329,6 +351,30 @@ export function ExchangeView({
       });
     } finally {
       setCancellingId(null);
+    }
+  };
+
+  const handleSettleMatch = async (matchId: string) => {
+    if (settlingMatchId) return;
+    setOrderNotice(null);
+    setSettlingMatchId(matchId);
+    try {
+      const settled = await settleOrderMatchViaRelayer(matchId);
+      setOrderNotice({
+        type: 'success',
+        text: `Relayer settled trade on Sepolia (${settled.match.amount} ${market.baseToken.symbol} @ ${settled.match.price} ${market.quoteToken.symbol}).`,
+        txHash: settled.match.settlementTxHash,
+      });
+      await loadBook();
+      onRefreshBalances();
+    } catch (err) {
+      setOrderNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Relayer settlement failed.',
+      });
+      await loadBook();
+    } finally {
+      setSettlingMatchId(null);
     }
   };
 
@@ -403,6 +449,11 @@ export function ExchangeView({
             <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold border border-cv-accent/30 bg-cv-accent/10 text-cv-accent">
               EIP-712 On-Chain Format · Sepolia
             </span>
+            {book.relayer?.enabled && (
+              <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold border border-emerald-500/30 bg-emerald-500/10 text-emerald-700">
+                Gas Relayer Active · Min {book.relayer.minSponsoredQuote} {market.quoteToken.symbol}
+              </span>
+            )}
           </div>
           <p className="text-xs text-cv-text-secondary mt-1 font-mono">
             Settlement: {shortenAddress(settlementAddress)} · {market.baseToken.symbol}:{' '}
@@ -650,28 +701,69 @@ export function ExchangeView({
           {/* Recent Matches */}
           <div>
             <h3 className="text-xs font-semibold uppercase tracking-widest text-cv-text-muted mb-2">
-              Recent Off-Chain Matches (Seller&apos;s Price)
+              Recent Matches &amp; On-Chain Settlement
             </h3>
-            <div className="bg-cv-surface-dark border border-cv-border rounded-xl p-3 space-y-1.5 max-h-40 overflow-y-auto">
+            <div className="bg-cv-surface-dark border border-cv-border rounded-xl p-3 space-y-2 max-h-52 overflow-y-auto">
               {book.recentMatches.length === 0 ? (
                 <p className="text-xs text-cv-text-muted text-center py-4">
-                  No off-chain matches executed yet.
+                  No matches executed yet.
                 </p>
               ) : (
                 book.recentMatches.map((match) => (
                   <div
                     key={match.id}
-                    className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono py-1 px-2 rounded bg-cv-surface border border-cv-border/60"
+                    className="space-y-1 text-xs font-mono py-2 px-2.5 rounded-lg bg-cv-surface border border-cv-border/60"
                   >
-                    <span className="font-semibold text-cv-accent">
-                      {match.price} {market.quoteToken.symbol}
-                    </span>
-                    <span>
-                      {match.amount} {market.baseToken.symbol}
-                    </span>
-                    <span className="text-cv-text-muted">
-                      {shortenAddress(match.buyerAddress)} ⇄ {shortenAddress(match.sellerAddress)}
-                    </span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-cv-accent">
+                        {match.amount} {market.baseToken.symbol} @ {match.price}{' '}
+                        {market.quoteToken.symbol} ({match.quoteAmount} {market.quoteToken.symbol})
+                      </span>
+                      <span
+                        className={`text-[10px] font-sans font-semibold px-2 py-0.5 rounded border ${
+                          match.settlementStatus === 'SETTLED'
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : match.settlementStatus === 'FAILED'
+                              ? 'bg-rose-50 text-rose-600 border-rose-200'
+                              : 'bg-amber-50 text-amber-700 border-amber-200'
+                        }`}
+                      >
+                        {formatSettlementStatus(match.settlementStatus)}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-cv-text-muted">
+                      <span>
+                        {shortenAddress(match.buyerAddress)} ⇄ {shortenAddress(match.sellerAddress)}{' '}
+                        ·{' '}
+                        {match.gasSponsoredEligible
+                          ? 'Gas Sponsored'
+                          : `< ${match.minSponsoredQuote} ${market.quoteToken.symbol} Min`}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {match.settlementTxHash && (
+                          <a
+                            href={`https://sepolia.etherscan.io/tx/${match.settlementTxHash}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-cv-accent hover:underline font-semibold"
+                          >
+                            tx: {shortenAddress(match.settlementTxHash)}
+                          </a>
+                        )}
+                        {(match.settlementStatus === 'PENDING' ||
+                          match.settlementStatus === 'FAILED') &&
+                          match.gasSponsoredEligible && (
+                            <button
+                              type="button"
+                              onClick={() => void handleSettleMatch(match.id)}
+                              disabled={settlingMatchId === match.id}
+                              className="font-sans font-semibold text-emerald-700 hover:underline disabled:opacity-50"
+                            >
+                              {settlingMatchId === match.id ? 'Settling...' : 'Settle Now'}
+                            </button>
+                          )}
+                      </div>
+                    </div>
                   </div>
                 ))
               )}
@@ -851,14 +943,24 @@ export function ExchangeView({
               )}
 
               {orderNotice && (
-                <p
+                <div
                   role="status"
-                  className={`text-xs font-medium ${
+                  className={`text-xs font-medium space-y-1 ${
                     orderNotice.type === 'success' ? 'text-emerald-600' : 'text-rose-500'
                   }`}
                 >
-                  {orderNotice.text}
-                </p>
+                  <p>{orderNotice.text}</p>
+                  {orderNotice.txHash && (
+                    <a
+                      href={`https://sepolia.etherscan.io/tx/${orderNotice.txHash}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-block font-mono underline font-semibold"
+                    >
+                      Verify Settlement Tx on Sepolia Etherscan ({shortenAddress(orderNotice.txHash)})
+                    </a>
+                  )}
+                </div>
               )}
 
               <Button

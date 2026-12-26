@@ -108,12 +108,16 @@ CryptoVaultSettlement.sol settleMatchedOrders():
 Users must first approve the settlement contract to spend their tokens (ERC-20 allowance). A relayer
 paying gas does not give it permission to move your tokens.
 
-## Gas and the relayer (planned)
+## Gas and the relayer (implemented — selective sponsorship)
 
-Gasless does not mean free: a relayer submits the transaction and pays the ETH gas. CryptoVault uses
-selectively sponsored gas: viewing markets, creating orders and off-chain cancellation cost no gas;
-eligible settlements may be sponsored within limits (per-user quotas, daily budgets, minimum trade
-value, maximum gas price, rate limiting); excessive or suspicious requests are rejected or user-paid.
+Gasless does not mean free: the server's gas relayer submits `settleMatchedOrders` on Ethereum Sepolia
+and pays the ETH gas. CryptoVault uses selectively sponsored gas: viewing markets, creating signed
+orders and off-chain cancellation cost no gas; matched trades whose quote value meets the minimum
+threshold (default `10 cvUSDC`, configured via `RELAYER_MIN_TRADE_USDC`) are automatically submitted
+by the relayer and marked `SETTLED` strictly after verifying the Sepolia transaction receipt
+(`status === 1`, target `CryptoVaultSettlement` address, and matching `OrderSettled` event log).
+Trades below the minimum stay `PENDING` without spending relayer gas, and unverified settlement status
+updates are blocked (`HTTP 403`).
 
 ## Troubleshooting
 
@@ -137,11 +141,11 @@ ERC-20 (`cvWETH`, `cvUSDC`) balances, testnet faucet minting (`faucetMint`), lim
 approvals and revocations (`approve(0)`), Sepolia deployment of `CryptoVaultSettlement`, `cvWETH`, and
 `cvUSDC`, unified EIP-712 contract `Order` signing across frontend/backend/contract, pre-order on-chain
 balance/allowance/reservation/expiry enforcement, off-chain order book and seller-price matching engine,
-settlement status tracking API, portfolio view, local RAG assistant service.
+selective server gas relayer (`>= 10 cvUSDC` minimum trade value) and on-chain Sepolia receipt +
+`OrderSettled` event verification before marking trades `SETTLED`, portfolio view, local RAG assistant service.
 
-Planned: server relayer settlement submission (with minimum trade amount) and on-chain receipt/event
-verification before marking trades settled, multi-ERC-20 token registry + pair selector + `cvDCT/cvUSDC`,
-safe signing confirmation screen.
+Planned: multi-ERC-20 token registry + pair selector + `cvDCT/cvUSDC` (Stage 5), safe signing
+confirmation screen and documentation update (Stage 6).
 
 ## Known security limitations
 A browser wallet is not equivalent to a hardware wallet. Risks include malicious browser extensions,

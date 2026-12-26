@@ -5,20 +5,28 @@ import type { DbQueryFn } from './routes/users';
 import { createOrdersRouter } from './routes/orders';
 import type { GenericDbQueryFn, OrderDbClient } from './routes/orders';
 import type { OnChainTokenChecker } from './services/sepoliaTokenChecker';
+import type { SettlementService } from './services/settlementRelayer';
 
 export interface AppDependencies {
   query: DbQueryFn;
   checkConnection: () => Promise<unknown>;
   getClient?: () => Promise<OrderDbClient>;
   tokenChecker?: OnChainTokenChecker;
+  settlementService?: SettlementService;
 }
 
 /**
  * Creates the Express application without binding a port or importing live DB config,
- * allowing offline HTTP route tests with a mock database and mock on-chain checker.
+ * allowing offline HTTP route tests with a mock database, mock token checker, and mock relayer.
  * Routing under `/api` is compatible with Vite same-origin dev proxying without CORS.
  */
-export function createApp({ query, checkConnection, getClient, tokenChecker }: AppDependencies) {
+export function createApp({
+  query,
+  checkConnection,
+  getClient,
+  tokenChecker,
+  settlementService,
+}: AppDependencies) {
   const app = express();
 
   app.use(express.json());
@@ -61,10 +69,15 @@ export function createApp({ query, checkConnection, getClient, tokenChecker }: A
   // Unverified public wallet-address registration endpoint (not authentication)
   app.use('/api/users', createUsersRouter(query));
 
-  // Off-chain limit order book & FIFO price-time matching endpoints
+  // Off-chain limit order book, FIFO matching, gas relayer & on-chain settlement verification
   app.use(
     '/api/orders',
-    createOrdersRouter(query as unknown as GenericDbQueryFn, getClient, tokenChecker)
+    createOrdersRouter(
+      query as unknown as GenericDbQueryFn,
+      getClient,
+      tokenChecker,
+      settlementService
+    )
   );
 
   return app;

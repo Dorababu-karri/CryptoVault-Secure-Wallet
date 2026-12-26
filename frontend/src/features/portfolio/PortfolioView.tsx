@@ -1,7 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Card } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
-import { fetchOrderBook } from '../../api/orders';
+import {
+  fetchOrderBook,
+  settleOrderMatchViaRelayer,
+  verifyOrderMatchTx,
+} from '../../api/orders';
 import type { OrderBookSnapshot } from '../../api/orders';
 import type {
   TokenPositionsStatus,
@@ -62,6 +66,13 @@ export function PortfolioView({
     cvUSDC: '',
   });
   const [busyTokenAction, setBusyTokenAction] = useState<string | null>(null);
+  const [settlingMatchId, setSettlingMatchId] = useState<string | null>(null);
+  const [verifyHashInputs, setVerifyHashInputs] = useState<Record<string, string>>({});
+  const [verifyingMatchId, setVerifyingMatchId] = useState<string | null>(null);
+  const [settlementNotice, setSettlementNotice] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const [tokenNotice, setTokenNotice] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -165,6 +176,59 @@ export function PortfolioView({
       });
     } finally {
       setBusyTokenAction(null);
+    }
+  };
+
+  const refreshBookOnly = async () => {
+    const snap = await fetchOrderBook('cvWETH/cvUSDC');
+    setBook(snap);
+  };
+
+  const handleSponsoredSettle = async (matchId: string) => {
+    if (settlingMatchId) return;
+    setSettlementNotice(null);
+    setSettlingMatchId(matchId);
+    try {
+      const res = await settleOrderMatchViaRelayer(matchId);
+      setSettlementNotice({
+        type: 'success',
+        text: `Settled on Sepolia via Gas Relayer (tx ${shortenAddress(res.match.settlementTxHash ?? '')}).`,
+      });
+      await refreshBookOnly();
+      onRefreshBalance();
+    } catch (err) {
+      setSettlementNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Sponsored settlement failed.',
+      });
+      await refreshBookOnly().catch(() => {});
+    } finally {
+      setSettlingMatchId(null);
+    }
+  };
+
+  const handleVerifyTx = async (matchId: string) => {
+    const rawHash = (verifyHashInputs[matchId] ?? '').trim();
+    if (!rawHash || verifyingMatchId) return;
+    setSettlementNotice(null);
+    setVerifyingMatchId(matchId);
+    try {
+      await verifyOrderMatchTx(matchId, rawHash);
+      setVerifyHashInputs((prev) => ({ ...prev, [matchId]: '' }));
+      setSettlementNotice({
+        type: 'success',
+        text: 'On-chain receipt and OrderSettled event verified — match marked Settled.',
+      });
+      await refreshBookOnly();
+      onRefreshBalance();
+    } catch (err) {
+      setSettlementNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'On-chain verification failed.',
+      });
+      await refreshBookOnly().catch(() => {});
+    } finally {
+      setVerifyingMatchId(null);
     }
   };
 
@@ -450,35 +514,94 @@ export function PortfolioView({
           <h2 className="text-sm font-semibold uppercase tracking-widest text-cv-text-muted">
             My Matched Trades ({myMatches.length})
           </h2>
+          {settlementNotice && (
+            <p
+              role="status"
+              className={`text-xs font-medium ${
+                settlementNotice.type === 'success' ? 'text-emerald-600' : 'text-rose-500'
+              }`}
+            >
+              {settlementNotice.text}
+            </p>
+          )}
           {isLoadingActivity && <p className="text-xs text-cv-text-muted">Loading matches...</p>}
           {activityError && <p className="text-xs text-rose-500">{activityError}</p>}
           {!isLoadingActivity && !activityError && myMatches.length === 0 && (
             <p className="text-xs text-cv-text-muted py-4">No matched trades yet.</p>
           )}
-          <div className="space-y-2">
+          <div className="space-y-2.5">
             {myMatches.map((match) => (
               <div
                 key={match.id}
-                className="flex items-center justify-between gap-2 bg-cv-surface-dark border border-cv-border rounded-lg px-3 py-2 text-xs font-mono"
+                className="space-y-2 bg-cv-surface-dark border border-cv-border rounded-lg px-3 py-2.5 text-xs font-mono"
               >
-                <div>
-                  <span className="font-semibold text-cv-text-primary">
-                    {match.amount} cvWETH @ {match.price} cvUSDC
-                  </span>
-                  {match.settlementTxHash && (
-                    <a
-                      href={`https://sepolia.etherscan.io/tx/${match.settlementTxHash}`}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="block text-[10px] text-cv-accent hover:underline mt-0.5"
-                    >
-                      tx: {shortenAddress(match.settlementTxHash)}
-                    </a>
-                  )}
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="font-semibold text-cv-text-primary">
+                      {match.amount} cvWETH @ {match.price} cvUSDC ({match.quoteAmount} cvUSDC)
+                    </span>
+                    <span className="block text-[10px] font-sans text-cv-text-muted mt-0.5">
+                      {match.gasSponsoredEligible
+                        ? `Gas Sponsored Eligible (≥ ${match.minSponsoredQuote} cvUSDC)`
+                        : `Below ${match.minSponsoredQuote} cvUSDC Relayer Min (Self-Settle)`}
+                    </span>
+                    {match.settlementTxHash && (
+                      <a
+                        href={`https://sepolia.etherscan.io/tx/${match.settlementTxHash}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="block text-[10px] text-cv-accent hover:underline mt-0.5"
+                      >
+                        tx: {shortenAddress(match.settlementTxHash)}
+                      </a>
+                    )}
+                  </div>
+                  <div className="flex flex-col items-end gap-1">
+                    <span className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-cv-surface text-cv-text-secondary border border-cv-border font-sans font-semibold">
+                      {formatSettlementStatus(match.settlementStatus)}
+                    </span>
+                    {(match.settlementStatus === 'PENDING' ||
+                      match.settlementStatus === 'FAILED') &&
+                      match.gasSponsoredEligible && (
+                        <button
+                          type="button"
+                          onClick={() => void handleSponsoredSettle(match.id)}
+                          disabled={settlingMatchId === match.id}
+                          className="text-[11px] font-sans font-semibold text-emerald-700 hover:underline disabled:opacity-50"
+                        >
+                          {settlingMatchId === match.id ? 'Settling...' : 'Settle via Relayer'}
+                        </button>
+                      )}
+                  </div>
                 </div>
-                <span className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-cv-surface text-cv-text-secondary border border-cv-border font-sans font-semibold">
-                  {formatSettlementStatus(match.settlementStatus)}
-                </span>
+
+                {match.settlementStatus !== 'SETTLED' && (
+                  <div className="flex items-center gap-1.5 pt-1 border-t border-cv-border/60">
+                    <input
+                      type="text"
+                      placeholder="0x... Sepolia tx hash to verify"
+                      value={verifyHashInputs[match.id] ?? ''}
+                      disabled={verifyingMatchId === match.id}
+                      onChange={(e) =>
+                        setVerifyHashInputs((prev) => ({
+                          ...prev,
+                          [match.id]: e.target.value,
+                        }))
+                      }
+                      className="flex-1 bg-cv-surface border border-cv-border rounded px-2 py-1 text-[11px] text-cv-text-primary focus:outline-none focus:ring-1 focus:ring-cv-accent"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleVerifyTx(match.id)}
+                      disabled={
+                        verifyingMatchId === match.id || !(verifyHashInputs[match.id] ?? '').trim()
+                      }
+                      className="px-2 py-1 rounded bg-cv-surface border border-cv-border hover:bg-cv-surface-light text-[11px] font-sans font-semibold text-cv-accent disabled:opacity-40"
+                    >
+                      {verifyingMatchId === match.id ? 'Checking...' : 'Verify On-Chain'}
+                    </button>
+                  </div>
+                )}
               </div>
             ))}
           </div>

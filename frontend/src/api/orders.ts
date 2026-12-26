@@ -38,19 +38,31 @@ export interface PublicOrderMatchRecord {
   pair: TradingPair;
   price: string;
   amount: string;
+  quoteAmount: string;
   priceRaw: string;
   amountRaw: string;
+  quoteAmountRaw: string;
   buyerAddress: string;
   sellerAddress: string;
+  gasSponsoredEligible: boolean;
+  minSponsoredQuote: string;
   settlementStatus: SettlementStatus;
   settlementTxHash: string | null;
   settledAt: string | null;
+  settlementNote: string | null;
   createdAt: string;
+}
+
+export interface RelayerPolicyInfo {
+  enabled: boolean;
+  address: string | null;
+  minSponsoredQuote: string;
 }
 
 export interface OrderBookSnapshot {
   pair: TradingPair;
   verifyingContract?: string;
+  relayer?: RelayerPolicyInfo;
   bids: PublicOrderRecord[];
   asks: PublicOrderRecord[];
   recentMatches: PublicOrderMatchRecord[];
@@ -81,9 +93,23 @@ export interface PlaceOrderResponse {
   matches: PublicOrderMatchRecord[];
 }
 
+export interface SettleMatchResponse {
+  match: PublicOrderMatchRecord;
+  gasSponsored: boolean;
+  gasUsed: string | null;
+}
+
+export interface VerifyMatchTxResponse {
+  match: PublicOrderMatchRecord;
+  verified: boolean;
+  blockNumber: number | null;
+  gasUsed: string | null;
+}
+
 const ETHEREUM_ADDRESS_REGEX = /^0x[0-9a-fA-F]{40}$/;
 const UINT256_REGEX = /^\d+$/;
 const SIGNATURE_REGEX = /^0x[0-9a-fA-F]{130}$/;
+const TX_HASH_REGEX = /^0x[0-9a-fA-F]{64}$/;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -176,13 +202,18 @@ function parseMatchRecord(raw: unknown): PublicOrderMatchRecord {
     pair,
     price,
     amount,
+    quoteAmount,
     priceRaw,
     amountRaw,
+    quoteAmountRaw,
     buyerAddress,
     sellerAddress,
+    gasSponsoredEligible,
+    minSponsoredQuote,
     settlementStatus,
     settlementTxHash,
     settledAt,
+    settlementNote,
     createdAt,
   } = raw;
 
@@ -214,13 +245,18 @@ function parseMatchRecord(raw: unknown): PublicOrderMatchRecord {
     pair,
     price,
     amount,
+    quoteAmount: typeof quoteAmount === 'string' ? quoteAmount : '0',
     priceRaw: typeof priceRaw === 'string' ? priceRaw : '0',
     amountRaw: typeof amountRaw === 'string' ? amountRaw : '0',
+    quoteAmountRaw: typeof quoteAmountRaw === 'string' ? quoteAmountRaw : '0',
     buyerAddress,
     sellerAddress,
+    gasSponsoredEligible: Boolean(gasSponsoredEligible),
+    minSponsoredQuote: typeof minSponsoredQuote === 'string' ? minSponsoredQuote : '10',
     settlementStatus: validSettlementStatus,
     settlementTxHash: typeof settlementTxHash === 'string' ? settlementTxHash : null,
     settledAt: typeof settledAt === 'string' ? settledAt : null,
+    settlementNote: typeof settlementNote === 'string' ? settlementNote : null,
     createdAt,
   };
 }
@@ -255,20 +291,29 @@ export async function fetchOrderBook(
     throw new Error('Malformed order book response payload.');
   }
 
+  let relayer: RelayerPolicyInfo | undefined;
+  if (isPlainObject(parsed.relayer)) {
+    relayer = {
+      enabled: Boolean(parsed.relayer.enabled),
+      address: typeof parsed.relayer.address === 'string' ? parsed.relayer.address : null,
+      minSponsoredQuote:
+        typeof parsed.relayer.minSponsoredQuote === 'string'
+          ? parsed.relayer.minSponsoredQuote
+          : '10',
+    };
+  }
+
   return {
     pair: parsed.pair,
     verifyingContract:
       typeof parsed.verifyingContract === 'string' ? parsed.verifyingContract : undefined,
+    relayer,
     bids: parsed.bids.map(parseOrderRecord),
     asks: parsed.asks.map(parseOrderRecord),
     recentMatches: parsed.recentMatches.map(parseMatchRecord),
   };
 }
 
-/**
- * Submits strictly public EIP-712 signed contract Order fields to the off-chain
- * matching engine. Never accepts or sends private keys, mnemonics, or passwords.
- */
 export async function placeLimitOrder(
   request: PlaceOrderRequest,
   fetchImpl: typeof fetch = fetch
@@ -389,6 +434,93 @@ export async function cancelLimitOrder(
   }
 
   return parseOrderRecord(parsed.order);
+}
+
+/**
+ * Triggers server gas-relayer settlement for an eligible matched trade and waits
+ * for on-chain Sepolia receipt + OrderSettled event verification.
+ */
+export async function settleOrderMatchViaRelayer(
+  matchId: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<SettleMatchResponse> {
+  const response = await fetchImpl(`/api/orders/matches/${encodeURIComponent(matchId)}/settle`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+
+  let parsed: unknown;
+  try {
+    parsed = await response.json();
+  } catch {
+    throw new Error(`Invalid settlement response (HTTP ${response.status}).`);
+  }
+
+  if (!response.ok) {
+    const serverMessage =
+      isPlainObject(parsed) && typeof parsed.error === 'string'
+        ? parsed.error
+        : `Relayer settlement failed (HTTP ${response.status}).`;
+    throw new Error(serverMessage);
+  }
+
+  if (!isPlainObject(parsed)) {
+    throw new Error('Malformed settlement response.');
+  }
+
+  return {
+    match: parseMatchRecord(parsed.match),
+    gasSponsored: Boolean(parsed.gasSponsored),
+    gasUsed: typeof parsed.gasUsed === 'string' ? parsed.gasUsed : null,
+  };
+}
+
+/**
+ * Requests server on-chain verification of a Sepolia transaction hash against a
+ * matched trade (checks receipt.status === 1, contract address, and OrderSettled event).
+ */
+export async function verifyOrderMatchTx(
+  matchId: string,
+  txHash: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<VerifyMatchTxResponse> {
+  const trimmed = txHash.trim();
+  if (!TX_HASH_REGEX.test(trimmed)) {
+    throw new Error('Enter a valid 32-byte Sepolia transaction hash (0x + 64 hex chars).');
+  }
+
+  const response = await fetchImpl(`/api/orders/matches/${encodeURIComponent(matchId)}/verify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ txHash: trimmed }),
+  });
+
+  let parsed: unknown;
+  try {
+    parsed = await response.json();
+  } catch {
+    throw new Error(`Invalid verification response (HTTP ${response.status}).`);
+  }
+
+  if (!response.ok) {
+    const serverMessage =
+      isPlainObject(parsed) && typeof parsed.error === 'string'
+        ? parsed.error
+        : `Transaction verification failed (HTTP ${response.status}).`;
+    throw new Error(serverMessage);
+  }
+
+  if (!isPlainObject(parsed)) {
+    throw new Error('Malformed verification response.');
+  }
+
+  return {
+    match: parseMatchRecord(parsed.match),
+    verified: Boolean(parsed.verified),
+    blockNumber: typeof parsed.blockNumber === 'number' ? parsed.blockNumber : null,
+    gasUsed: typeof parsed.gasUsed === 'string' ? parsed.gasUsed : null,
+  };
 }
 
 export interface TokenReservationInfo {

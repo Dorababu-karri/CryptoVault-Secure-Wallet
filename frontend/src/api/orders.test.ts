@@ -3,6 +3,8 @@ import {
   fetchOrderBook,
   fetchWalletReservations,
   placeLimitOrder,
+  settleOrderMatchViaRelayer,
+  verifyOrderMatchTx,
 } from './orders';
 import { DEFAULT_SETTLEMENT_CONTRACT_ADDRESS } from '../contracts/settlement';
 import { DEFAULT_CVUSDC_ADDRESS, DEFAULT_CVWETH_ADDRESS } from '../contracts/tokens';
@@ -200,6 +202,46 @@ async function runOrdersApiTests() {
       reservations.cvUSDC.formattedReserved === '1250',
     'fetchWalletReservations parses reserved cvWETH and cvUSDC totals'
   );
+
+  // 7. settleOrderMatchViaRelayer & verifyOrderMatchTx
+  const sampleMatch = {
+    id: '00000000-0000-4000-8000-000000000099',
+    buyOrderId: sampleOrder.id,
+    sellOrderId: '00000000-0000-4000-8000-000000000002',
+    pair: 'cvWETH/cvUSDC',
+    price: '2400',
+    amount: '0.5',
+    quoteAmount: '1200',
+    priceRaw: '2400000000',
+    amountRaw: '500000000000000000',
+    quoteAmountRaw: '1200000000',
+    buyerAddress: sampleAddress,
+    sellerAddress: '0x2222222222222222222222222222222222222222',
+    gasSponsoredEligible: true,
+    minSponsoredQuote: '10',
+    settlementStatus: 'SETTLED',
+    settlementTxHash: `0x${'b'.repeat(64)}`,
+    settledAt: '2026-12-26T10:00:00.000Z',
+    createdAt: '2026-12-26T09:59:00.000Z',
+  };
+
+  const settledResp = await settleOrderMatchViaRelayer(sampleMatch.id, (async () =>
+    new Response(
+      JSON.stringify({ match: sampleMatch, gasSponsored: true, gasUsed: '145000' }),
+      { status: 200 }
+    )) as typeof fetch);
+  assert(
+    settledResp.gasSponsored === true && settledResp.match.settlementStatus === 'SETTLED',
+    'settleOrderMatchViaRelayer parses gas-sponsored settled match'
+  );
+
+  let badHashRejected = false;
+  try {
+    await verifyOrderMatchTx(sampleMatch.id, 'not-a-tx-hash');
+  } catch {
+    badHashRejected = true;
+  }
+  assert(badHashRejected, 'verifyOrderMatchTx rejects malformed transaction hash locally before fetch');
 
   console.log(`\nResults: ${passed}/${total} passed.`);
   if (passed !== total) process.exit(1);

@@ -29,6 +29,8 @@ import {
 } from '../services/eip712';
 import { TokenRpcUnavailableError } from '../services/sepoliaTokenChecker';
 import type { OnChainTokenChecker } from '../services/sepoliaTokenChecker';
+import { DEFAULT_MIN_TRADE_QUOTE_HUMAN } from '../services/settlementRelayer';
+import type { ExpectedSettlementMatch, SettlementService } from '../services/settlementRelayer';
 
 const ETHEREUM_ADDRESS_REGEX = /^0x[0-9a-fA-F]{40}$/;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -119,13 +121,18 @@ export interface PublicOrderMatchRecord {
   pair: TradingPair;
   price: string;
   amount: string;
+  quoteAmount: string;
   priceRaw: string;
   amountRaw: string;
+  quoteAmountRaw: string;
   buyerAddress: string;
   sellerAddress: string;
+  gasSponsoredEligible: boolean;
+  minSponsoredQuote: string;
   settlementStatus: SettlementStatus;
   settlementTxHash: string | null;
   settledAt: string | null;
+  settlementNote?: string | null;
   createdAt: string;
 }
 
@@ -192,9 +199,20 @@ function mapOrderRow(row: OrderDbRow, market: MarketPairDefinition): PublicOrder
   };
 }
 
-function mapMatchRow(row: OrderMatchDbRow, market: MarketPairDefinition): PublicOrderMatchRecord {
+function mapMatchRow(
+  row: OrderMatchDbRow,
+  market: MarketPairDefinition,
+  settlementService?: SettlementService,
+  note?: string | null
+): PublicOrderMatchRecord {
   const priceRaw = String(row.price_raw ?? '0');
   const amountRaw = String(row.amount_raw ?? '0');
+  const quoteRawBig = computeQuoteAmountRaw(BigInt(amountRaw), BigInt(priceRaw));
+  const minHuman =
+    settlementService?.getMinSponsoredQuoteHuman() ?? DEFAULT_MIN_TRADE_QUOTE_HUMAN;
+  const minRaw = settlementService
+    ? settlementService.getMinSponsoredQuoteRaw(market.quoteToken.decimals)
+    : ethers.parseUnits(minHuman, market.quoteToken.decimals);
 
   return {
     id: String(row.id),
@@ -205,21 +223,26 @@ function mapMatchRow(row: OrderMatchDbRow, market: MarketPairDefinition): Public
     amount: row.amount_raw
       ? formatRawAmount(amountRaw, market)
       : stripTrailingZeros(String(row.amount)),
+    quoteAmount: formatTokenRaw(quoteRawBig, market.quoteToken),
     priceRaw,
     amountRaw,
+    quoteAmountRaw: quoteRawBig.toString(10),
     buyerAddress: String(row.buyer_address).toLowerCase(),
     sellerAddress: String(row.seller_address).toLowerCase(),
+    gasSponsoredEligible: quoteRawBig >= minRaw,
+    minSponsoredQuote: minHuman,
     settlementStatus: row.settlement_status ?? 'PENDING',
     settlementTxHash: typeof row.settlement_tx_hash === 'string' ? row.settlement_tx_hash : null,
     settledAt: row.settled_at ? toIsoString(row.settled_at) : null,
+    settlementNote: note ?? null,
     createdAt: toIsoString(row.created_at),
   };
 }
 
 /**
  * Computes total raw token units currently promised by `makerLower` for `tokenLower` across:
- *   1) Non-expired OPEN / PARTIAL orders (remaining_amount_raw for SELL baseToken, quote equivalent for BUY quoteToken)
- *   2) Unsettled (PENDING / SUBMITTED) order_matches where the on-chain transfer has not settled yet.
+ *   1) Non-expired OPEN / PARTIAL orders
+ *   2) Unsettled (PENDING / SUBMITTED) order_matches where on-chain transfer has not settled yet.
  */
 export async function computeMakerTokenReservation(
   dbExec: GenericDbQueryFn,
@@ -229,7 +252,6 @@ export async function computeMakerTokenReservation(
 ): Promise<bigint> {
   let reserved = 0n;
 
-  // 1a. Open/partial non-expired SELL orders where tokenLower is base_token
   const openSellRes = await dbExec(
     `SELECT remaining_amount_raw
      FROM orders
@@ -247,7 +269,6 @@ export async function computeMakerTokenReservation(
     }
   }
 
-  // 1b. Open/partial non-expired BUY orders where tokenLower is quote_token
   const openBuyRes = await dbExec(
     `SELECT remaining_amount_raw, price_raw
      FROM orders
@@ -273,7 +294,6 @@ export async function computeMakerTokenReservation(
     }
   }
 
-  // 2a. Unsettled matches where makerLower is seller of base_token = tokenLower
   const pendingSellMatchesRes = await dbExec(
     `SELECT om.amount_raw
      FROM order_matches om
@@ -289,7 +309,6 @@ export async function computeMakerTokenReservation(
     }
   }
 
-  // 2b. Unsettled matches where makerLower is buyer of quote_token = tokenLower
   const pendingBuyMatchesRes = await dbExec(
     `SELECT om.amount_raw, om.price_raw
      FROM order_matches om
@@ -314,53 +333,6 @@ export async function computeMakerTokenReservation(
   }
 
   return reserved;
-}
-
-export function parseSettlementUpdatePayload(body: unknown):
-  | { ok: true; settlementStatus: Exclude<SettlementStatus, 'PENDING'>; settlementTxHash: string | null }
-  | { ok: false; error: string } {
-  if (!isPlainObject(body)) {
-    return { ok: false, error: 'Request body must be a JSON object.' };
-  }
-
-  const keys = Object.keys(body);
-  if (keys.some((key) => key !== 'settlementStatus' && key !== 'settlementTxHash')) {
-    return {
-      ok: false,
-      error: 'Request body may contain only settlementStatus and optional settlementTxHash.',
-    };
-  }
-
-  const { settlementStatus, settlementTxHash } = body;
-  if (
-    settlementStatus !== 'SUBMITTED' &&
-    settlementStatus !== 'SETTLED' &&
-    settlementStatus !== 'FAILED'
-  ) {
-    return { ok: false, error: 'settlementStatus must be SUBMITTED, SETTLED, or FAILED.' };
-  }
-
-  if (settlementStatus === 'SUBMITTED' || settlementStatus === 'SETTLED') {
-    if (typeof settlementTxHash !== 'string' || !TX_HASH_REGEX.test(settlementTxHash)) {
-      return {
-        ok: false,
-        error: 'settlementTxHash must be a valid 32-byte transaction hash (0x + 64 hex chars).',
-      };
-    }
-    return { ok: true, settlementStatus, settlementTxHash: settlementTxHash.toLowerCase() };
-  }
-
-  if (settlementTxHash !== undefined && settlementTxHash !== null) {
-    if (typeof settlementTxHash !== 'string' || !TX_HASH_REGEX.test(settlementTxHash)) {
-      return {
-        ok: false,
-        error: 'settlementTxHash must be a valid 32-byte transaction hash (0x + 64 hex chars).',
-      };
-    }
-    return { ok: true, settlementStatus, settlementTxHash: settlementTxHash.toLowerCase() };
-  }
-
-  return { ok: true, settlementStatus, settlementTxHash: null };
 }
 
 function mapRowToCandidate(row: OrderDbRow): BookOrderCandidate {
@@ -597,15 +569,323 @@ export function parseCancelOrderPayload(
   };
 }
 
-/**
- * Creates the `/api/orders` router using the single CryptoVaultSettlement.sol EIP-712
- * Order format across frontend, backend, and Sepolia smart contract, with on-chain
- * balance, allowance, open-order reservation, and expiry enforcement.
- */
+export function parseVerifyTxPayload(
+  body: unknown
+): { ok: true; txHash: string } | { ok: false; error: string } {
+  if (!isPlainObject(body)) {
+    return { ok: false, error: 'Request body must be a JSON object.' };
+  }
+
+  const keys = Object.keys(body);
+  if (keys.length !== 1 || keys[0] !== 'txHash') {
+    return { ok: false, error: 'Request body must contain strictly txHash.' };
+  }
+
+  if (typeof body.txHash !== 'string' || !TX_HASH_REGEX.test(body.txHash)) {
+    return {
+      ok: false,
+      error: 'txHash must be a valid 32-byte transaction hash (0x + 64 hex chars).',
+    };
+  }
+
+  return { ok: true, txHash: body.txHash.toLowerCase() };
+}
+
+interface LoadedMatchBundle {
+  matchRow: OrderMatchDbRow;
+  buyRow: OrderDbRow;
+  sellRow: OrderDbRow;
+  market: MarketPairDefinition;
+  expected: ExpectedSettlementMatch;
+}
+
+async function loadMatchWithOrders(
+  dbQuery: GenericDbQueryFn,
+  matchId: string,
+  settlementContract: string
+): Promise<LoadedMatchBundle | null> {
+  const matchRes = await dbQuery(
+    `SELECT id, buy_order_id, sell_order_id, pair, price, amount, price_raw, amount_raw,
+            buyer_address, seller_address, settlement_status, settlement_tx_hash, settled_at, created_at
+     FROM order_matches
+     WHERE id = $1
+     LIMIT 1`,
+    [matchId]
+  );
+
+  const matchRow = matchRes.rows[0] as unknown as OrderMatchDbRow | undefined;
+  if (!matchRow) return null;
+
+  const ordersRes = await dbQuery(
+    `SELECT id, maker_address, pair, side, price, amount, remaining_amount,
+            price_raw, amount_raw, remaining_amount_raw, base_token, quote_token,
+            verifying_contract, status, signature, order_nonce, order_expiry, created_at
+     FROM orders
+     WHERE id IN ($1, $2)`,
+    [matchRow.buy_order_id, matchRow.sell_order_id]
+  );
+
+  const orderRows = ordersRes.rows as unknown as OrderDbRow[];
+  const buyRow = orderRows.find((o) => String(o.id) === String(matchRow.buy_order_id));
+  const sellRow = orderRows.find((o) => String(o.id) === String(matchRow.sell_order_id));
+  if (!buyRow || !sellRow) return null;
+
+  const market = getMarketByPair(String(matchRow.pair)) ?? getSupportedMarkets()[0];
+  const fillAmountRaw = BigInt(String(matchRow.amount_raw ?? '0'));
+  const executionPriceRaw = BigInt(String(matchRow.price_raw ?? '0'));
+
+  const expected: ExpectedSettlementMatch = {
+    settlementContract,
+    buyOrder: {
+      maker: String(buyRow.maker_address).toLowerCase(),
+      baseToken: String(buyRow.base_token ?? market.baseToken.address).toLowerCase(),
+      quoteToken: String(buyRow.quote_token ?? market.quoteToken.address).toLowerCase(),
+      isBuy: true,
+      amount: String(buyRow.amount_raw),
+      price: String(buyRow.price_raw),
+      nonce: String(buyRow.order_nonce ?? '0'),
+      expiry: Number(buyRow.order_expiry ?? 0),
+    },
+    sellOrder: {
+      maker: String(sellRow.maker_address).toLowerCase(),
+      baseToken: String(sellRow.base_token ?? market.baseToken.address).toLowerCase(),
+      quoteToken: String(sellRow.quote_token ?? market.quoteToken.address).toLowerCase(),
+      isBuy: false,
+      amount: String(sellRow.amount_raw),
+      price: String(sellRow.price_raw),
+      nonce: String(sellRow.order_nonce ?? '0'),
+      expiry: Number(sellRow.order_expiry ?? 0),
+    },
+    fillAmountRaw,
+    executionPriceRaw,
+    expectedQuoteAmountRaw: computeQuoteAmountRaw(fillAmountRaw, executionPriceRaw),
+  };
+
+  return { matchRow, buyRow, sellRow, market, expected };
+}
+
+async function runSponsoredSettlementForMatch(
+  matchId: string,
+  dbQuery: GenericDbQueryFn,
+  settlementService: SettlementService,
+  settlementContract: string
+): Promise<
+  | { ok: true; status: number; match: PublicOrderMatchRecord; gasSponsored: true; gasUsed: string | null }
+  | { ok: false; status: number; error: string; match?: PublicOrderMatchRecord }
+> {
+  if (!settlementService.relayerAddress) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'Gas relayer is not configured on the server.',
+    };
+  }
+
+  const bundle = await loadMatchWithOrders(dbQuery, matchId, settlementContract);
+  if (!bundle) {
+    return { ok: false, status: 404, error: 'Order match not found.' };
+  }
+
+  const { matchRow, buyRow, sellRow, market, expected } = bundle;
+  const currentStatus = matchRow.settlement_status ?? 'PENDING';
+  if (currentStatus === 'SETTLED') {
+    return {
+      ok: false,
+      status: 409,
+      error: 'Order match is already settled on-chain.',
+      match: mapMatchRow(matchRow, market, settlementService),
+    };
+  }
+  if (currentStatus === 'SUBMITTED') {
+    return {
+      ok: false,
+      status: 409,
+      error: 'Settlement transaction is already in flight for this match.',
+      match: mapMatchRow(matchRow, market, settlementService),
+    };
+  }
+
+  const minRaw = settlementService.getMinSponsoredQuoteRaw(market.quoteToken.decimals);
+  const minHuman = settlementService.getMinSponsoredQuoteHuman();
+  if (expected.expectedQuoteAmountRaw < minRaw) {
+    const quoteHuman = formatTokenRaw(expected.expectedQuoteAmountRaw, market.quoteToken);
+    const reason = `Trade value (${quoteHuman} ${market.quoteToken.symbol}) is below the gas relayer minimum (${minHuman} ${market.quoteToken.symbol}).`;
+    return {
+      ok: false,
+      status: 400,
+      error: reason,
+      match: mapMatchRow(matchRow, market, settlementService, reason),
+    };
+  }
+
+  const nowUnix = Math.floor(Date.now() / 1000);
+  if (
+    Number(buyRow.order_expiry ?? 0) <= nowUnix ||
+    Number(sellRow.order_expiry ?? 0) <= nowUnix
+  ) {
+    const failedRes = await dbQuery(
+      `UPDATE order_matches
+       SET settlement_status = 'FAILED'
+       WHERE id = $1
+       RETURNING id, buy_order_id, sell_order_id, pair, price, amount, price_raw, amount_raw,
+                 buyer_address, seller_address, settlement_status, settlement_tx_hash, settled_at, created_at`,
+      [matchId]
+    );
+    const failedRow = (failedRes.rows[0] as unknown as OrderMatchDbRow | undefined) ?? matchRow;
+    const reason = 'Cannot settle match because one of the matched orders has expired.';
+    return {
+      ok: false,
+      status: 400,
+      error: reason,
+      match: mapMatchRow(failedRow, market, settlementService, reason),
+    };
+  }
+
+  if (!buyRow.signature || !sellRow.signature) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Matched orders are missing EIP-712 signatures required for on-chain settlement.',
+    };
+  }
+
+  // Atomically claim the match into SUBMITTED to block concurrent duplicate submissions
+  const claimRes = await dbQuery(
+    `UPDATE order_matches
+     SET settlement_status = 'SUBMITTED'
+     WHERE id = $1 AND COALESCE(settlement_status, 'PENDING') IN ('PENDING', 'FAILED')
+     RETURNING id, buy_order_id, sell_order_id, pair, price, amount, price_raw, amount_raw,
+               buyer_address, seller_address, settlement_status, settlement_tx_hash, settled_at, created_at`,
+    [matchId]
+  );
+  if (!claimRes.rows[0]) {
+    return {
+      ok: false,
+      status: 409,
+      error: 'Match is already being settled or already settled.',
+    };
+  }
+
+  let txHash: string;
+  try {
+    const sub = await settlementService.submitSettlement({
+      ...expected,
+      buySignature: buyRow.signature,
+      sellSignature: sellRow.signature,
+    });
+    txHash = sub.txHash;
+  } catch (err) {
+    const failedRes = await dbQuery(
+      `UPDATE order_matches
+       SET settlement_status = 'FAILED'
+       WHERE id = $1
+       RETURNING id, buy_order_id, sell_order_id, pair, price, amount, price_raw, amount_raw,
+                 buyer_address, seller_address, settlement_status, settlement_tx_hash, settled_at, created_at`,
+      [matchId]
+    );
+    const failedRow = (failedRes.rows[0] as unknown as OrderMatchDbRow | undefined) ?? matchRow;
+    const reason =
+      err instanceof Error
+        ? `Relayer settlement broadcast failed: ${err.message}`
+        : 'Relayer settlement broadcast failed.';
+    return {
+      ok: false,
+      status: 502,
+      error: reason,
+      match: mapMatchRow(failedRow, market, settlementService, reason),
+    };
+  }
+
+  // Save submitted txHash immediately BEFORE waiting for receipt confirmation
+  await dbQuery(
+    `UPDATE order_matches SET settlement_tx_hash = $1 WHERE id = $2`,
+    [txHash, matchId]
+  );
+
+  try {
+    const verification = await settlementService.verifySettlementTx(txHash, expected);
+    if (verification.verified) {
+      const settledRes = await dbQuery(
+        `UPDATE order_matches
+         SET settlement_status = 'SETTLED',
+             settlement_tx_hash = $1,
+             settled_at = CURRENT_TIMESTAMP
+         WHERE id = $2
+         RETURNING id, buy_order_id, sell_order_id, pair, price, amount, price_raw, amount_raw,
+                   buyer_address, seller_address, settlement_status, settlement_tx_hash, settled_at, created_at`,
+        [txHash, matchId]
+      );
+      const settledRow =
+        (settledRes.rows[0] as unknown as OrderMatchDbRow | undefined) ?? {
+          ...matchRow,
+          settlement_status: 'SETTLED',
+          settlement_tx_hash: txHash,
+        };
+      return {
+        ok: true,
+        status: 200,
+        match: mapMatchRow(
+          settledRow,
+          market,
+          settlementService,
+          'Gas sponsored by relayer and verified via OrderSettled event on Sepolia.'
+        ),
+        gasSponsored: true,
+        gasUsed: verification.gasUsed,
+      };
+    }
+
+    if (verification.reverted) {
+      const failedRes = await dbQuery(
+        `UPDATE order_matches
+         SET settlement_status = 'FAILED',
+             settlement_tx_hash = $1
+         WHERE id = $2
+         RETURNING id, buy_order_id, sell_order_id, pair, price, amount, price_raw, amount_raw,
+                   buyer_address, seller_address, settlement_status, settlement_tx_hash, settled_at, created_at`,
+        [txHash, matchId]
+      );
+      const failedRow = (failedRes.rows[0] as unknown as OrderMatchDbRow | undefined) ?? matchRow;
+      return {
+        ok: false,
+        status: 400,
+        error: verification.reason,
+        match: mapMatchRow(failedRow, market, settlementService, verification.reason),
+      };
+    }
+
+    // Still pending confirmation on Sepolia; leave SUBMITTED with txHash saved
+    const subRow: OrderMatchDbRow = {
+      ...matchRow,
+      settlement_status: 'SUBMITTED',
+      settlement_tx_hash: txHash,
+    };
+    return {
+      ok: false,
+      status: 202,
+      error: verification.reason,
+      match: mapMatchRow(subRow, market, settlementService, verification.reason),
+    };
+  } catch {
+    const subRow: OrderMatchDbRow = {
+      ...matchRow,
+      settlement_status: 'SUBMITTED',
+      settlement_tx_hash: txHash,
+    };
+    return {
+      ok: false,
+      status: 503,
+      error: 'Sepolia RPC unavailable while verifying settlement receipt; txHash recorded as SUBMITTED.',
+      match: mapMatchRow(subRow, market, settlementService),
+    };
+  }
+}
+
 export function createOrdersRouter(
   dbQuery: GenericDbQueryFn,
   getClient?: () => Promise<OrderDbClient>,
-  tokenChecker?: OnChainTokenChecker
+  tokenChecker?: OnChainTokenChecker,
+  settlementService?: SettlementService
 ): Router {
   const router = Router();
 
@@ -613,6 +893,12 @@ export function createOrdersRouter(
     res.json({
       chainId: SEPOLIA_CHAIN_ID,
       settlementContract: getSettlementContractAddress(),
+      relayer: {
+        enabled: Boolean(settlementService?.relayerAddress),
+        address: settlementService?.relayerAddress ?? null,
+        minSponsoredQuote:
+          settlementService?.getMinSponsoredQuoteHuman() ?? DEFAULT_MIN_TRADE_QUOTE_HUMAN,
+      },
       markets: getSupportedMarkets(),
     });
   });
@@ -719,12 +1005,18 @@ export function createOrdersRouter(
       res.json({
         pair: market.pair,
         verifyingContract: getSettlementContractAddress(),
+        relayer: {
+          enabled: Boolean(settlementService?.relayerAddress),
+          address: settlementService?.relayerAddress ?? null,
+          minSponsoredQuote:
+            settlementService?.getMinSponsoredQuoteHuman() ?? DEFAULT_MIN_TRADE_QUOTE_HUMAN,
+        },
         baseToken: market.baseToken,
         quoteToken: market.quoteToken,
         bids: (bidsRes.rows as unknown as OrderDbRow[]).map((row) => mapOrderRow(row, market)),
         asks: (asksRes.rows as unknown as OrderDbRow[]).map((row) => mapOrderRow(row, market)),
         recentMatches: (matchesRes.rows as unknown as OrderMatchDbRow[]).map((row) =>
-          mapMatchRow(row, market)
+          mapMatchRow(row, market, settlementService)
         ),
       });
     } catch {
@@ -779,11 +1071,21 @@ export function createOrdersRouter(
       ? computeQuoteAmountRaw(BigInt(orderData.amountRaw), BigInt(orderData.priceRaw))
       : BigInt(orderData.amountRaw);
 
+    let committedOrder: PublicOrderRecord | null = null;
+    let recordedMatches: PublicOrderMatchRecord[] = [];
+
     const client = await getClient();
+    let released = false;
+    const safeRelease = () => {
+      if (!released) {
+        released = true;
+        client.release();
+      }
+    };
+
     try {
       await client.query('BEGIN');
 
-      // 1. Pre-check duplicate nonce so replay attempts return 409 immediately
       const existingNonceRes = await client.query(
         `SELECT id FROM orders WHERE maker_address = $1 AND order_nonce = $2 LIMIT 1`,
         [orderData.maker, orderData.nonce]
@@ -794,7 +1096,6 @@ export function createOrdersRouter(
         return;
       }
 
-      // 2. Enforce on-chain ERC-20 balance, settlement allowance, and open-order reservations
       if (tokenChecker) {
         const reservedRaw = await computeMakerTokenReservation(
           client.query.bind(client),
@@ -933,7 +1234,6 @@ export function createOrdersRouter(
 
       let restingOrders = (counterRes.rows as unknown as OrderDbRow[]).map(mapRowToCandidate);
 
-      // Filter out any resting counter-order whose maker later revoked allowance or moved tokens
       if (tokenChecker && restingOrders.length > 0) {
         const counterSpendToken =
           counterSide === 'SELL' ? orderData.market.baseToken : orderData.market.quoteToken;
@@ -956,7 +1256,7 @@ export function createOrdersRouter(
               backedCandidates.push(candidate);
             }
           } catch {
-            // Skip unverifiable counter-order rather than creating an unbacked match
+            // Skip unverifiable counter-order
           }
         }
         restingOrders = backedCandidates;
@@ -987,7 +1287,6 @@ export function createOrdersRouter(
         );
       }
 
-      const recordedMatches: PublicOrderMatchRecord[] = [];
       for (const execMatch of matchOutcome.matches) {
         const matchHumanPrice = formatRawPrice(execMatch.priceRaw, orderData.market);
         const matchHumanAmount = formatRawAmount(execMatch.amountRaw, orderData.market);
@@ -1014,7 +1313,7 @@ export function createOrdersRouter(
 
         const matchRow = matchInsertRes.rows[0] as unknown as OrderMatchDbRow | undefined;
         if (matchRow) {
-          recordedMatches.push(mapMatchRow(matchRow, orderData.market));
+          recordedMatches.push(mapMatchRow(matchRow, orderData.market, settlementService));
         }
       }
 
@@ -1047,16 +1346,12 @@ export function createOrdersRouter(
       }
 
       await client.query('COMMIT');
-
-      res.status(201).json({
-        order: mapOrderRow(finalOrderRow, orderData.market),
-        matches: recordedMatches,
-      });
+      committedOrder = mapOrderRow(finalOrderRow, orderData.market);
     } catch (error) {
       try {
         await client.query('ROLLBACK');
       } catch {
-        // Ignore rollback failure and return safe error
+        // Ignore rollback failure
       }
       const pgCode =
         typeof error === 'object' && error !== null && 'code' in error
@@ -1068,9 +1363,44 @@ export function createOrdersRouter(
       }
       console.error('Database error while placing or matching off-chain order.');
       res.status(500).json({ error: 'Failed to place limit order.' });
+      return;
     } finally {
-      client.release();
+      safeRelease();
     }
+
+    // Release DB client first, then trigger automatic gas-sponsored settlement for eligible matches
+    if (settlementService && settlementService.relayerAddress && recordedMatches.length > 0) {
+      const updatedMatches: PublicOrderMatchRecord[] = [];
+      for (const m of recordedMatches) {
+        if (!m.gasSponsoredEligible) {
+          updatedMatches.push({
+            ...m,
+            settlementNote: `Trade value (${m.quoteAmount} ${orderData.market.quoteToken.symbol}) is below the ${m.minSponsoredQuote} ${orderData.market.quoteToken.symbol} gas relayer minimum — left PENDING.`,
+          });
+          continue;
+        }
+
+        const settleOutcome = await runSponsoredSettlementForMatch(
+          m.id,
+          dbQuery,
+          settlementService,
+          settlementContract
+        );
+        if (settleOutcome.ok) {
+          updatedMatches.push(settleOutcome.match);
+        } else if (settleOutcome.match) {
+          updatedMatches.push(settleOutcome.match);
+        } else {
+          updatedMatches.push({ ...m, settlementNote: settleOutcome.error });
+        }
+      }
+      recordedMatches = updatedMatches;
+    }
+
+    res.status(201).json({
+      order: committedOrder,
+      matches: recordedMatches,
+    });
   });
 
   router.delete('/:id', async (req: Request, res: Response) => {
@@ -1127,45 +1457,169 @@ export function createOrdersRouter(
     }
   });
 
-  router.patch('/matches/:id/settlement', async (req: Request, res: Response) => {
+  /**
+   * POST /api/orders/matches/:id/settle
+   * Submits gas-sponsored settlement via the server relayer (if trade >= minimum quote value)
+   * and marks SETTLED strictly after verifying the Sepolia receipt and OrderSettled event.
+   */
+  router.post('/matches/:id/settle', async (req: Request, res: Response) => {
     const matchId = String(req.params.id ?? '');
     if (!UUID_REGEX.test(matchId)) {
       res.status(400).json({ error: 'Invalid match ID format.' });
       return;
     }
 
-    const parsed = parseSettlementUpdatePayload(req.body);
+    if (!settlementService) {
+      res.status(503).json({ error: 'Settlement relayer service is not configured.' });
+      return;
+    }
+
+    const outcome = await runSponsoredSettlementForMatch(
+      matchId,
+      dbQuery,
+      settlementService,
+      getSettlementContractAddress()
+    );
+
+    if (outcome.ok) {
+      res.status(200).json({
+        match: outcome.match,
+        gasSponsored: true,
+        gasUsed: outcome.gasUsed,
+      });
+      return;
+    }
+
+    res.status(outcome.status).json({
+      error: outcome.error,
+      match: outcome.match ?? null,
+    });
+  });
+
+  /**
+   * POST /api/orders/matches/:id/verify
+   * Verifies a submitted Sepolia transaction hash on-chain (receipt.status === 1,
+   * contract address, and matching OrderSettled event) before marking SETTLED.
+   */
+  router.post('/matches/:id/verify', async (req: Request, res: Response) => {
+    const matchId = String(req.params.id ?? '');
+    if (!UUID_REGEX.test(matchId)) {
+      res.status(400).json({ error: 'Invalid match ID format.' });
+      return;
+    }
+
+    const parsed = parseVerifyTxPayload(req.body);
     if (!parsed.ok) {
       res.status(400).json({ error: parsed.error });
       return;
     }
 
-    try {
-      const settledAtExpr =
-        parsed.settlementStatus === 'SETTLED' ? 'CURRENT_TIMESTAMP' : 'settled_at';
-      const updateRes = await dbQuery(
-        `UPDATE order_matches
-         SET settlement_status = $1,
-             settlement_tx_hash = COALESCE($2, settlement_tx_hash),
-             settled_at = ${settledAtExpr}
-         WHERE id = $3
-         RETURNING id, buy_order_id, sell_order_id, pair, price, amount, price_raw, amount_raw,
-                   buyer_address, seller_address, settlement_status, settlement_tx_hash, settled_at, created_at`,
-        [parsed.settlementStatus, parsed.settlementTxHash, matchId]
-      );
+    if (!settlementService) {
+      res.status(503).json({ error: 'On-chain settlement verifier is not configured.' });
+      return;
+    }
 
-      const updatedRow = updateRes.rows[0] as unknown as OrderMatchDbRow | undefined;
-      if (!updatedRow) {
+    const settlementContract = getSettlementContractAddress();
+
+    try {
+      // Prevent reusing a transaction hash already attached to a different match
+      const dupHashRes = await dbQuery(
+        `SELECT id FROM order_matches WHERE LOWER(settlement_tx_hash) = $1 AND id <> $2 LIMIT 1`,
+        [parsed.txHash, matchId]
+      );
+      if (dupHashRes.rows.length > 0) {
+        res.status(409).json({
+          error: 'Transaction hash is already recorded on a different trade match.',
+        });
+        return;
+      }
+
+      const bundle = await loadMatchWithOrders(dbQuery, matchId, settlementContract);
+      if (!bundle) {
         res.status(404).json({ error: 'Order match not found.' });
         return;
       }
 
-      const market = getMarketByPair(String(updatedRow.pair)) ?? getSupportedMarkets()[0];
-      res.json({ match: mapMatchRow(updatedRow, market) });
+      if (bundle.matchRow.settlement_status === 'SETTLED') {
+        res.json({
+          match: mapMatchRow(bundle.matchRow, bundle.market, settlementService),
+          verified: true,
+        });
+        return;
+      }
+
+      const verification = await settlementService.verifySettlementTx(
+        parsed.txHash,
+        bundle.expected
+      );
+
+      if (verification.verified) {
+        const settledRes = await dbQuery(
+          `UPDATE order_matches
+           SET settlement_status = 'SETTLED',
+               settlement_tx_hash = $1,
+               settled_at = CURRENT_TIMESTAMP
+           WHERE id = $2
+           RETURNING id, buy_order_id, sell_order_id, pair, price, amount, price_raw, amount_raw,
+                     buyer_address, seller_address, settlement_status, settlement_tx_hash, settled_at, created_at`,
+          [parsed.txHash, matchId]
+        );
+        const updatedRow =
+          (settledRes.rows[0] as unknown as OrderMatchDbRow | undefined) ?? bundle.matchRow;
+        res.json({
+          match: mapMatchRow(
+            updatedRow,
+            bundle.market,
+            settlementService,
+            'Verified via on-chain Sepolia receipt and OrderSettled event.'
+          ),
+          verified: true,
+          blockNumber: verification.blockNumber,
+          gasUsed: verification.gasUsed,
+        });
+        return;
+      }
+
+      if (verification.reverted) {
+        const failedRes = await dbQuery(
+          `UPDATE order_matches
+           SET settlement_status = 'FAILED',
+               settlement_tx_hash = $1
+           WHERE id = $2
+           RETURNING id, buy_order_id, sell_order_id, pair, price, amount, price_raw, amount_raw,
+                     buyer_address, seller_address, settlement_status, settlement_tx_hash, settled_at, created_at`,
+          [parsed.txHash, matchId]
+        );
+        const failedRow =
+          (failedRes.rows[0] as unknown as OrderMatchDbRow | undefined) ?? bundle.matchRow;
+        res.status(400).json({
+          error: verification.reason,
+          match: mapMatchRow(failedRow, bundle.market, settlementService, verification.reason),
+        });
+        return;
+      }
+
+      res.status(400).json({
+        error: verification.reason,
+        match: mapMatchRow(bundle.matchRow, bundle.market, settlementService, verification.reason),
+      });
     } catch {
-      console.error('Database error while updating match settlement status.');
-      res.status(500).json({ error: 'Failed to update settlement status.' });
+      console.error('Error while verifying on-chain settlement transaction.');
+      res.status(503).json({
+        error: 'Unable to verify settlement transaction on Sepolia RPC.',
+      });
     }
+  });
+
+  /**
+   * PATCH /api/orders/matches/:id/settlement
+   * Locked down per Spec §10 & §14: unverified client status updates are forbidden.
+   */
+  router.patch('/matches/:id/settlement', (_req: Request, res: Response) => {
+    res.status(403).json({
+      error:
+        'Unverified settlement status updates are forbidden. Use POST /api/orders/matches/:id/settle or POST /api/orders/matches/:id/verify.',
+    });
   });
 
   return router;
